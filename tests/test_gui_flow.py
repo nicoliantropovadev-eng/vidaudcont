@@ -19,7 +19,10 @@ def fresh_app_state():
     """Qt test mode keeps its own settings folder between runs: start every test from an empty one."""
     QStandardPaths.setTestModeEnabled(True)
     QSettings("VidAudCont", "VidAudCont").clear()
+    for n in range(1, 6):  # projects made by earlier tests
+        QSettings("VidAudCont", f"VidAudCont-p{n}").clear()
     d = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+    shutil.rmtree(os.path.join(d, "projects"), ignore_errors=True)
     for name in os.listdir(d) if os.path.isdir(d) else []:
         if name.startswith(("session.json", "titles.json", "seen_files.json")):  # with spare and put-aside copies
             os.remove(os.path.join(d, name))
@@ -1088,3 +1091,66 @@ def test_transcripts_go_one_after_another(tmp_path, monkeypatch):
         w2.close()
     finally:
         sheet.close()
+
+
+def test_a_spanish_project_beside_the_english_one(tmp_path, monkeypatch):
+    """A new project has its own settings and file list; the English one stays as it was. In the Spanish project
+    the columns show the language and the English, a recording with much English is not cut (its note goes to E),
+    and the clean time left after the cuts is counted."""
+    from .mock_sheet import MockSheet
+    app = QApplication.instance() or QApplication([])
+    fresh_app_state()
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: pytest.fail(f"error dialog: {a[2] if len(a) > 2 else a}"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.Yes)
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    from vidaudcont.gui.main_window import C_ACC, C_FIT, C_TOPIC, MainWindow, add_project, project_list
+    english = tmp_path / "english.m4a"
+    shutil.copy(resources.asset("selftest.m4a"), english)
+    w = MainWindow()
+    assert w.project["id"] == "" and w.settings.language == "en"
+    w.add_paths([str(english)])
+    entry = add_project("Испанский — ЛА", "es")
+    w.switch_project(entry["id"])
+    assert w.switch_to == entry["id"] and not w.isVisible()
+
+    grid = [["", "", "Link", "", ""]] + [["", "", f"https://youtu.be/{c * 11}", "", ""] for c in "AB"]
+    sheet = MockSheet(grid, key="k")
+    try:
+        es = MainWindow()                                   # the project chosen last opens
+        assert es.project["name"] == "Испанский — ЛА" and es.settings.language == "es"
+        assert not es.settings.accent and "suscrib*" in es.settings.words and not es.items
+        assert es.table.horizontalHeaderItem(C_ACC).text() == "Язык"
+        es.settings.words = ""                              # made-up results: no transcription
+        es.sheet_cfg = {"url": sheet.url, "key": "k", "lang": "ru", "write_note": True}
+        base = {"duration": 76.0, "speech_ratio": 0.8, "timecodes": "start-0:06", "segments": [[6.0, 70.0]],
+                "hints": [], "cuts": [{"start": 0.0, "end": 6.0, "reasons": ["x"]}], "transcript": "", "speech_db": -20.0,
+                "accent": None, "topic": None, "dialogue": None, "bg_music": {"thr": 0.1, "found": [], "share": 0.0}}
+        spanish = {"target": "es", "target_share": 0.97, "english_share": 0.01, "english_n": 1, "english_per_10min": 0.9,
+                   "english_unfit": 10.0, "other": {}, "found": [], "pieces": None}
+        files = {"bueno.m4a": (2, dict(base, language=spanish)),
+                 "spanglish.m4a": (3, dict(base, language=dict(spanish, english_share=0.3, english_n=20)))}
+        for name, (row, res) in files.items():
+            shutil.copy(resources.asset("selftest.m4a"), tmp_path / name)
+            es._add_item(str(tmp_path / name), {"status": "готово", "result": res, "row": row, "row_how": "вручную"})
+        assert [es.table.item(r, C_FIT).text() for r in range(2)] == ["✓ да", "✗ много английского"]
+        assert es.table.item(0, C_ACC).text() == "исп. 97%" and es.table.item(1, C_TOPIC).text() == "30%, кусков 20"
+        assert "Язык:" in es._checks_html(files["bueno.m4a"][1])
+        es._update_hours()
+        assert "вырезано 0 ч 00 мин из 50 ч" in es.hours.text() and "ждёт вырезки ещё 1 ч 10 мин" not in es.hours.text()
+        assert es.clean_time()[2:] == (70.0, 1)
+        es.cut_all()
+        wait(app, lambda: es.worker.pending == 0 and es.net.pending == 0
+             and all(it.get("cut") or it.get("noted") for it in es.items.values()), timeout=300)
+        assert sheet.cell(2, 4) == "start-0:06" and sheet.cell(3, 5) == "МНОГО АНГЛИЙСКОГО"
+        assert es.clean_time()[:2] == (70.0, 1)
+        es._update_hours()
+        assert "вырезано 0 ч 01 мин из 50 ч (файлов: 1)" in es.hours.text()
+        es.close()
+    finally:
+        sheet.close()
+
+    back = MainWindow("")                                   # the English project: its list and settings as they were
+    assert [os.path.basename(it["path"]) for it in back.items.values()] == ["english.m4a"]
+    assert back.settings.language == "en" and back.settings.accent
+    assert [p["name"] for p in project_list()] == ["Английский — медицина", "Испанский — ЛА"]
+    back.close()

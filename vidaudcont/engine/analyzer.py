@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import unicodedata
 from collections import Counter
 from dataclasses import asdict, dataclass
 
@@ -37,7 +38,10 @@ KIND_BG_MUSIC = "фоновая музыка под речью"
 BG_MUSIC_WINDOW = 9     # seconds the music probability is averaged over: a music bed plays on, words come and go
 BG_MUSIC_MIN_RUN = 10   # ... and cut when it stays up this long
 UNFIT_MUSIC_SHARE = 0.5  # music under this share of the speech or more: the recording does not fit
+LANG_UNFIT_SHARE = 0.5   # less of the speech than this heard in the project's language: the recording does not fit
 WORDS_DEFAULT = "YouTube, subscribe, video, channel, actor, exam"
+WORDS_DEFAULT_ES = "YouTube, suscríbete, suscrib*, canal, vídeo, campanita, dale like, patreon"
+LANGUAGES = {"en": "английский", "es": "испанский"}
 
 
 @dataclass
@@ -68,6 +72,18 @@ class Settings:
     dialogue: bool = True       # tell a conversation (two voices taking turns) from a lecture or a voice-over
     only_suitable: bool = True  # "Cut all" cuts only what passes the checks turned on (accent, topic, conversation)
     threads: int = 0            # processor threads for analysis (0 = half of the logical cores)
+    language: str = "en"        # spoken language of the project: "en" (British medical) or "es" (Spanish, any)
+    english_cut: bool = True    # not English: stretches of English speech are cut ...
+    english_min: float = 2.0    # ... from this length, s (an English word inside a sentence stays)
+    english_unfit: float = 10.0  # ... and the recording does not fit with this % of its speech in English or more
+
+
+def default_settings(language="en"):
+    """The defaults of a project in this language: English projects check accent, topic and conversation;
+    the others check only the language (any accent, any topic, any format) and cut other-language stretches."""
+    if language == "en":
+        return Settings()
+    return Settings(language=language, accent=False, topic=False, dialogue=False, words=WORDS_DEFAULT_ES)
 
 
 ACCENT_NOTE = {"американский": "АМЕРИКАНСКИЙ АКЦЕНТ", "ирландский": "ИРЛАНДСКИЙ АКЦЕНТ",
@@ -172,16 +188,25 @@ def _load_state(torch, path):
         return torch.load(f, map_location="cpu")
 
 
-def load_whisper(models_dir, threads):
-    """Whisper base.en loaded from memory: CTranslate2 opens files by narrow path, which breaks on
-    Windows when the program sits in a folder with non-Latin letters."""
+WHISPER_MODELS = {"en": "whisper-base.en"}  # any other language: the multilingual model
+WHISPER_MULTI = "whisper-base"
+
+
+def whisper_name(language="en"):
+    return WHISPER_MODELS.get(language, WHISPER_MULTI)
+
+
+def load_whisper(models_dir, threads, language="en"):
+    """Whisper loaded from memory (base.en for English, the multilingual base for the rest): CTranslate2 opens
+    files by narrow path, which breaks on Windows when the program sits in a folder with non-Latin letters."""
     from faster_whisper import WhisperModel
-    d = os.path.join(models_dir, "whisper-base.en")
+    name = whisper_name(language)
+    d = os.path.join(models_dir, name)
     files = {}
     for name in ("model.bin", "config.json", "vocabulary.txt", "tokenizer.json"):
         with open(os.path.join(d, name), "rb") as f:
             files[name] = f.read()
-    return WhisperModel("whisper-base.en", device="cpu", compute_type="int8", cpu_threads=threads, files=files)
+    return WhisperModel(name, device="cpu", compute_type="int8", cpu_threads=threads, files=files)
 
 
 def default_threads():
@@ -199,7 +224,8 @@ class Models:
         self.threads = threads or default_threads()
         torch.set_num_threads(self.threads)
         self._lock = threading.Lock()
-        self._vad = self._tagger = self._accent = self._asr = self._speaker = None
+        self._vad = self._tagger = self._accent = self._speaker = self._langid = None
+        self._asr = {}  # model name -> Whisper
         # On Intel Macs torch (LLVM OpenMP) and CTranslate2 (Intel OpenMP) cannot share a process:
         # the transcription runs in a separate process of this same program there.
         self.asr_in_subprocess = ((sys.platform == "darwin" and platform.machine() == "x86_64")
@@ -212,7 +238,7 @@ class Models:
             with self._lock:
                 self.threads = n
                 torch.set_num_threads(n)
-                self._asr = None  # CTranslate2 takes its thread count at load time
+                self._asr = {}  # CTranslate2 takes its thread count at load time
 
     def vad(self):
         with self._lock:
@@ -267,6 +293,34 @@ class Models:
                 self._accent = (feats.eval(), norm.eval(), emb.eval(), clf.eval(), [labels[i] for i in range(len(labels))])
             return self._accent
 
+    def langid(self):
+        """VoxLingua107 ECAPA (SpeechBrain): which of 107 languages a few seconds of speech are in. Tells Spanish
+        from English right on 3-s pieces (120 of 120 on FLEURS Spanish and the English recordings)."""
+        with self._lock:
+            if self._langid is None:
+                import torch
+                _torch_amp_compat(torch)
+                from speechbrain.lobes.features import Fbank
+                from speechbrain.lobes.models.ECAPA_TDNN import ECAPA_TDNN
+                from speechbrain.lobes.models.Xvector import Classifier
+                from speechbrain.processing.features import InputNormalization
+                d = os.path.join(self.dir, "langid-voxlingua")
+                emb = ECAPA_TDNN(input_size=60, channels=[1024, 1024, 1024, 1024, 3072], kernel_sizes=[5, 3, 3, 3, 1],
+                                 dilations=[1, 2, 3, 4, 1], attention_channels=128, lin_neurons=256)
+                clf = Classifier(input_shape=[None, None, 256], activation=torch.nn.LeakyReLU, lin_blocks=1,
+                                 lin_neurons=512, out_neurons=107)
+                emb.load_state_dict(_load_state(torch, os.path.join(d, "embedding_model.ckpt")))
+                clf.load_state_dict(_load_state(torch, os.path.join(d, "classifier.ckpt")))
+                codes = {}
+                with open(os.path.join(d, "label_encoder.txt"), encoding="utf-8") as f:
+                    for line in f:  # 'es: Spanish' => 22
+                        if "=>" in line and ":" in line.split("=>")[0]:
+                            name, idx = line.split("=>")
+                            codes[int(idx)] = name.strip().strip("'").split(":")[0]
+                self._langid = (Fbank(n_mels=60).eval(), InputNormalization(norm_type="sentence", std_norm=False).eval(),
+                                emb.eval(), clf.eval(), [codes[i] for i in range(len(codes))])
+            return self._langid
+
     def speaker(self):
         """x-vector speaker embeddings (SpeechBrain, VoxCeleb). Tells voices apart well enough to see two
         people taking turns, at a fraction of the cost of ECAPA (10 s instead of 3 min per recording)."""
@@ -304,11 +358,12 @@ class Models:
                 out.append(emb(norm(feats(xt), lt), lt).squeeze(1).numpy())
         return np.concatenate(out)
 
-    def asr(self):
+    def asr(self, language="en"):
         with self._lock:
-            if self._asr is None:
-                self._asr = load_whisper(self.dir, self.threads)
-            return self._asr
+            name = whisper_name(language)
+            if name not in self._asr:
+                self._asr = {name: load_whisper(self.dir, self.threads, language)}  # one at a time: memory
+            return self._asr[name]
 
 
 # ---------------------------------------------------------------- analysis steps
@@ -517,6 +572,103 @@ def speech_chunks(segs, music_sec, st, max_len=8.0, min_len=3.0):
     return chunks
 
 
+# ---------------------------------------------------------------- which language
+LANG_PIECE = 3.0      # speech is told by language in pieces of about this length (1.5-4.5 s)
+LANG_MIN_SEG = 1.0    # shorter stretches of speech (a word or two) are not judged
+KIND_ENGLISH = "речь на английском"
+ENGLISH_SYSTEMATIC = 6  # English stretches per 10 min of speech from which the recording does not fit either
+# VoxLingua hears British English mostly as Welsh (cy: 0.73-0.99 on the English recordings), at times as Scots
+ENGLISH_LABELS = ("en", "cy", "sco")
+
+
+def language_windows(segs):
+    out = []
+    for s, e in segs:
+        if e - s < LANG_MIN_SEG:
+            continue
+        n = max(1, int(round((e - s) / LANG_PIECE)))
+        step = (e - s) / n
+        out += [(round(s + k * step, 2), round(s + (k + 1) * step, 2)) for k in range(n)]
+    return out
+
+
+def language_pieces(models, wav16, segs, batch=8, progress=None):
+    """[[start, end, P(English), P(Spanish), most likely language, its P]] for every piece of speech."""
+    import torch
+    feats, norm, emb, clf, codes = models.langid()
+    en, es = [codes.index(c) for c in ENGLISH_LABELS], codes.index("es")
+    wins = language_windows(segs)
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(wins), batch):
+            chunk = wins[i:i + batch]
+            clips = [wav16[int(s * 16000):int(e * 16000)] for s, e in chunk]
+            n = max(len(a) for a in clips)
+            x = np.zeros((len(chunk), n), np.float32)
+            lens = np.zeros(len(chunk), np.float32)
+            for j, a in enumerate(clips):
+                x[j, :len(a)] = a
+                lens[j] = max(len(a), 1) / n
+            xt, lt = torch.from_numpy(x), torch.from_numpy(lens)
+            p = clf(emb(norm(feats(xt), lt), lt)).squeeze(1).exp().numpy()  # the classifier gives log-probabilities
+            for (s, e), q in zip(chunk, p):
+                top = int(q.argmax())
+                out.append([s, e, round(float(q[en].sum()), 3), round(float(q[es]), 3), codes[top], round(float(q[top]), 3)])
+            if progress:
+                progress(min(1.0, (i + batch) / len(wins)))
+    return out
+
+
+def english_stretches(pieces, gap=1.5):
+    """Runs of pieces heard as English rather than Spanish: [[start, end, pieces]]."""
+    out = []
+    for s, e, pen, pes, _, _ in pieces or []:
+        if pen > pes and pen >= 0.5:
+            if out and s - out[-1][1] <= gap:
+                out[-1][1], out[-1][2] = e, out[-1][2] + 1
+            else:
+                out.append([s, e, 1])
+    return out
+
+
+def language_check(pieces, st, word_times=None):
+    """What the language pieces say for a project in st.language: cuts of the English stretches (from
+    st.english_min s, put into the pauses between words where the words are known) and the summary.
+    Returns (cuts, summary)."""
+    speech = sum(e - s for s, e, *_ in pieces or []) or 0.0
+    if not pieces:
+        return [], {"speech": 0.0, "target_share": None, "english_share": 0.0, "english_n": 0, "other": {}}
+    target = st.language
+    votes = Counter(p[4] for p in pieces)
+    target_sec = sum(e - s for s, e, _, _, top, _ in pieces if top == target)
+    votes = Counter("en" if top in ENGLISH_LABELS else top for top in votes.elements())
+    eng = english_stretches(pieces)
+    eng_sec = sum(e - s for s, e, pen, pes, _, _ in pieces if pen > pes and pen >= 0.5)  # without the pauses
+    cuts = []
+    if st.english_cut:
+        for s, e, _ in eng:
+            if e - s >= st.english_min:
+                s, e = _word_bounds(word_times, s, e)
+                cuts.append({"start": s, "end": e, "reason": KIND_ENGLISH})
+    other = {k: round(v / len(pieces), 2) for k, v in votes.most_common(4) if k not in (target, "en")}
+    return cuts, {"speech": round(speech, 1), "target_share": round(target_sec / speech, 3),
+                  "english_share": round(eng_sec / speech, 3), "english_n": len(eng),
+                  "english_per_10min": round(len(eng) / max(speech / 600, 1e-9), 1) if speech >= 60 else None,
+                  "other": other}
+
+
+def _word_bounds(word_times, s, e):
+    """A cut s..e moved out to the pauses around the words it touches (never into the middle of a word)."""
+    if not word_times:
+        return s, e
+    for w in word_times:
+        if w[0] < s < w[1]:
+            s = w[0]
+        if w[0] < e < w[1]:
+            e = w[1]
+    return float(math.floor(s * 10) / 10), float(math.ceil(e * 10) / 10)
+
+
 def accent_vote(models, wav16, chunks, max_chunks=80):
     if not chunks:
         return None
@@ -552,7 +704,7 @@ def accent_vote(models, wav16, chunks, max_chunks=80):
             "top": groups.most_common(1)[0][0], "non_british": other}
 
 
-def transcribe(model, clips, progress=None, words=False):
+def transcribe(model, clips, progress=None, words=False, language="en"):
     """Whisper text of each clip (16 kHz float32 arrays). words=True: [text, [[start, end, word, probability], …]]
     for each clip instead, the times in seconds from the start of the clip.
     Clips up to 30 s (pieces of speech) are decoded once each, as a whole: the usual decoding goes over the end of
@@ -562,10 +714,10 @@ def transcribe(model, clips, progress=None, words=False):
     out = []
     for i, clip in enumerate(clips):
         if whole is not None:
-            seg_iter, _ = whole.transcribe(clip, language="en", beam_size=1, word_timestamps=words, batch_size=1,
+            seg_iter, _ = whole.transcribe(clip, language=language, beam_size=1, word_timestamps=words, batch_size=1,
                                            clip_timestamps=[{"start": 0.0, "end": len(clip) / 16000}])
         else:
-            seg_iter, _ = model.transcribe(clip, language="en", beam_size=1, vad_filter=False,
+            seg_iter, _ = model.transcribe(clip, language=language, beam_size=1, vad_filter=False,
                                            condition_on_previous_text=False, word_timestamps=words)
         segs = list(seg_iter)
         text = " ".join(x.text.strip() for x in segs)
@@ -576,12 +728,12 @@ def transcribe(model, clips, progress=None, words=False):
     return out
 
 
-def _transcribe_in_subprocess(models, clips, words=False):
+def _transcribe_in_subprocess(models, clips, words=False, language="en"):
     with tempfile.TemporaryDirectory(prefix="vidaudcont-asr-") as d:
         src, dst = os.path.join(d, "clips.npz"), os.path.join(d, "texts.json")
         np.savez(src, *clips)
         cmd = resources.self_command() + ["--transcribe-clips", src, dst, "--threads", str(models.threads)] + \
-            (["--words"] if words else [])
+            (["--words"] if words else []) + ["--language", language]
         r = resources.run(cmd, capture_output=True, text=True, timeout=900)
         if r.returncode != 0 or not os.path.exists(dst):
             raise RuntimeError(f"расшифровка не удалась (код {r.returncode}): {(r.stderr or '')[-300:]}")
@@ -589,7 +741,7 @@ def _transcribe_in_subprocess(models, clips, words=False):
             return json.load(f)
 
 
-def transcribe_excerpts(models, wav16, dur, segs, n_excerpts=4, excerpt=45.0):
+def transcribe_excerpts(models, wav16, dur, segs, n_excerpts=4, excerpt=45.0, language="en"):
     if not segs:
         return ""
     starts, clips = [], []
@@ -599,7 +751,8 @@ def transcribe_excerpts(models, wav16, dur, segs, n_excerpts=4, excerpt=45.0):
         e = min(dur, s + excerpt)
         starts.append(s)
         clips.append(np.ascontiguousarray(wav16[int(s * 16000):int(e * 16000)], dtype=np.float32))
-    texts = _transcribe_in_subprocess(models, clips) if models.asr_in_subprocess else transcribe(models.asr(), clips)
+    texts = (_transcribe_in_subprocess(models, clips, language=language) if models.asr_in_subprocess
+             else transcribe(models.asr(language), clips, language=language))
     return "\n".join(f"[{fmt_time(s)}] {t}" for s, t in zip(starts, texts))
 
 
@@ -617,15 +770,15 @@ def speech_chunks_for_asr(segs, max_len=28.0, join_gap=1.5):
     return [(a, b) for a, b in out if b - a >= 0.3]
 
 
-def transcribe_full(models, wav16, segs, paragraph_gap=3.0, progress=None, words=False):
+def transcribe_full(models, wav16, segs, paragraph_gap=3.0, progress=None, words=False, language="en"):
     """The whole recording as text: every stretch of speech, a new paragraph after a longer pause.
     words=True: (text, [[start, end, word, probability], …] with times in seconds of the recording)."""
     chunks = speech_chunks_for_asr(segs)
     if not chunks:
         return ("", []) if words else ""
     clips = [np.ascontiguousarray(wav16[int(a * 16000):int(b * 16000)], dtype=np.float32) for a, b in chunks]
-    res = (_transcribe_in_subprocess(models, clips, words) if models.asr_in_subprocess
-           else transcribe(models.asr(), clips, progress, words))
+    res = (_transcribe_in_subprocess(models, clips, words, language) if models.asr_in_subprocess
+           else transcribe(models.asr(language), clips, progress, words, language))
     texts = [r[0] for r in res] if words else res
     out, prev_end = [], None
     for (a, b), t in zip(chunks, texts):
@@ -661,11 +814,18 @@ CLAUSE_PAUSE = 0.4
 KIND_WORD = "фраза со словом"
 
 
+def _fold(text):
+    """Lower case without accents: "Suscríbete" -> "suscribete", "Año" -> "ano" (Whisper writes Spanish words with or
+    without them, and so may whoever types the list)."""
+    return "".join(c for c in unicodedata.normalize("NFKD", text.lower().replace("’", "'"))
+                   if not unicodedata.combining(c))
+
+
 def word_list(text):
     """"YouTube, Subscribe; like and subscribe, subscri*" -> ["youtube", "subscribe", "like and subscribe", "subscri*"]."""
     out = []
     for part in re.split(r"[,;\n]+", text or ""):
-        entry = " ".join(re.findall(r"[\w'*]+", part.lower().replace("’", "'")))
+        entry = " ".join(re.findall(r"[\w'*]+", _fold(part)))
         if entry.strip("*'") and entry not in out:
             out.append(entry)
     return out
@@ -690,7 +850,7 @@ def _token_test(token):
 
 def _units(word):
     """The words Whisper heard as one ("YouTube's," "follow-up") in lower case, without punctuation."""
-    return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", word.lower().replace("’", "'"))
+    return re.findall(r"[a-z0-9]+(?:'[a-z]+)?", _fold(word))
 
 
 def find_phrases(words, entries, dur, whole=True):
@@ -789,11 +949,11 @@ def background_music(music_sec, segs, dur, st, base_cuts=()):
     return cuts, round(float((under & sp).sum() / sp.sum()), 3)
 
 
-def final_cuts(base_cuts, dur, st, music_sec=None, segs=None, phrases=()):
-    """The sound rules' cuts with the layers added on top: quiet background music, phrases with listed words.
-    Returns (cuts, background music cuts, share of the speech with music under it)."""
+def final_cuts(base_cuts, dur, st, music_sec=None, segs=None, phrases=(), foreign=()):
+    """The sound rules' cuts with the layers added on top: quiet background music, phrases with listed words,
+    stretches in another language. Returns (cuts, background music cuts, share of the speech with music under it)."""
     bg, share = background_music(music_sec, segs, dur, st, base_cuts)
-    extra = bg + list(phrases)
+    extra = bg + list(phrases) + list(foreign)
     return (merge_cuts(base_cuts, extra, dur, st) if extra else list(base_cuts)), bg, share
 
 
@@ -886,6 +1046,18 @@ def suitability(res, check_dialogue=True):
     None when the conversation check has not been done for it yet, or nothing was checked at all.
     check_dialogue=False (the check turned off in the settings): only the accent and the topic count."""
     d, t, a = res.get("dialogue"), res.get("topic"), res.get("accent")
+    lang = res.get("language")
+    if lang:  # a project in another language: any accent, topic and format; the language is what counts
+        why = []
+        name = LANGUAGES.get(lang.get("target"), lang.get("target"))
+        if lang.get("target_share") is not None and lang["target_share"] < LANG_UNFIT_SHARE:
+            why.append(f"НЕ {name.upper()} ЯЗЫК")
+        elif lang.get("english_share", 0.0) * 100 >= lang.get("english_unfit", 10.0) or \
+                (lang.get("english_per_10min") or 0) >= ENGLISH_SYSTEMATIC:
+            why.append("МНОГО АНГЛИЙСКОГО")
+        if (res.get("bg_music") or {}).get("share", 0.0) >= UNFIT_MUSIC_SHARE:
+            why.append("МУЗЫКА ПОД РЕЧЬЮ")
+        return why
     if check_dialogue and d is None:
         return None
     why = []
@@ -926,22 +1098,31 @@ def analyze(path, models, settings=None, progress=None, cancelled=None):
     step(0.5, "правила вырезки")
     base_cuts, events, hints, speech_db, music_sec = find_cuts(wav16, dur, segs, P, labels, st)
     accent = None
-    if st.accent:
+    if st.accent and st.language == "en":
         step(0.52, "определение акцента")
         accent = accent_vote(models, wav16, speech_chunks(segs, music_sec, st))
     dialogue = None
     if st.dialogue:
         step(0.58, "разговор или лекция")
         dialogue = dialogue_structure(models, wav16, segs)
+    pieces = None
+    if st.language != "en":
+        step(0.52, "какой язык")
+        pieces = language_pieces(models, wav16, segs, progress=lambda f: step(0.52 + 0.12 * f, "какой язык"))
     entries, found, full_text, word_times = word_list(st.words), [], None, None
     if entries:  # the whole recording with the time of each word; its text also serves as the transcript
         step(0.64, "расшифровка речи")
-        full_text, word_times = transcribe_full(models, wav16, segs, words=True,
+        full_text, word_times = transcribe_full(models, wav16, segs, words=True, language=st.language,
                                                 progress=lambda f: step(0.64 + 0.35 * f, "расшифровка речи"))
         found = find_phrases(word_times, entries, dur, st.words_phrase)
-    cuts, bg_found, music_share = final_cuts(base_cuts, dur, st, music_sec, segs, found)
+    language, foreign = None, []
+    if pieces is not None:
+        foreign, language = language_check(pieces, st, word_times)
+        language.update(target=st.language, english_unfit=st.english_unfit, found=foreign, pieces=pieces,
+                        params=[st.english_cut, st.english_min, st.english_unfit])
+    cuts, bg_found, music_share = final_cuts(base_cuts, dur, st, music_sec, segs, found, foreign)
     transcript, topic = "", None
-    if st.topic:
+    if st.topic and st.language == "en":
         if word_times is None:
             step(0.8, "расшифровка фрагментов для темы")
         transcript = (excerpts_from_words(word_times, dur) if word_times is not None
@@ -967,6 +1148,7 @@ def analyze(path, models, settings=None, progress=None, cancelled=None):
         "transcript": transcript,
         "phase": phase,
         "dialogue": dialogue,
+        "language": language,  # projects in other languages: language pieces, English stretches, shares
         "segments": segs,
         "music_per_second": [round(float(x), 3) for x in music_sec],
         "settings": asdict(st),

@@ -9,17 +9,18 @@ import shutil
 import threading
 import time
 import traceback
-from dataclasses import asdict, fields
+from dataclasses import asdict, fields, replace
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QGuiApplication, QPainter, QPen
+from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QGuiApplication, QPainter, QPen
 from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
-                               QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
-                               QTableWidget, QTableWidgetItem, QToolBar, QVBoxLayout, QWidget)
+                               QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
+                               QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget)
 
 from .. import __version__, cutter
-from ..engine.analyzer import Settings, default_threads, final_cuts, find_phrases, suitability, word_list
+from ..engine.analyzer import (LANGUAGES, Settings, default_settings, default_threads, final_cuts, find_phrases,
+                               language_check, suitability, word_list)
 from ..engine.pool import AnalysisPool
 from ..applog import log_event
 from ..downloads import (FolderWatcher, clean_link, first_rows, norm_path, parse_rows, repeats, select_links,
@@ -52,8 +53,13 @@ SETTING_LABELS = {
     "accent": ("Определять акцент", None, None, None),
     "topic": ("Проверять тему (медицинская ли)", None, None, None),
     "dialogue": ("Определять, разговор ли это (два голоса по очереди)", None, None, None),
+    "english_cut": ("Вырезать куски речи на английском", None, None, None),
+    "english_min": ("… от длины, с (английское слово внутри фразы остаётся)", 0.5, 30, 0.5),
+    "english_unfit": ("Не подходит, если английского в речи от, %", 1, 100, 1),
     "only_suitable": ("«Вырезать все»: только подходящие по проверкам выше (акцент, тема, разговор)", None, None, None),
 }
+ONLY_ENGLISH = {"accent", "topic", "dialogue"}  # checks of the English medical project
+NOT_ENGLISH = {"english_cut", "english_min", "english_unfit"}  # checks of projects in other languages
 
 
 def col_letter(n):
@@ -83,6 +89,45 @@ def app_data_dir():
     d = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
     os.makedirs(d, exist_ok=True)
     return d
+
+
+# ---------------------------------------------------------------- projects
+# A project has its own settings, table, folders and file list. The first one is the English medical project the
+# program always had: its settings and files stay where they were. Others are kept in QSettings
+# "VidAudCont-<id>" and in AppData/projects/<id>.
+MAIN_PROJECT = {"id": "", "name": "Английский — медицина", "language": "en"}
+
+
+def _base_settings():
+    return QSettings("VidAudCont", "VidAudCont")
+
+
+def project_list():
+    try:
+        more = json.loads(_base_settings().value("projects", "[]") or "[]")
+    except ValueError:
+        more = []
+    return [dict(MAIN_PROJECT)] + [p for p in more if isinstance(p, dict) and p.get("id")]
+
+
+def add_project(name, language):
+    """A new project; returns its entry."""
+    more = project_list()[1:]
+    n = 1
+    while any(p["id"] == f"p{n}" for p in more):
+        n += 1
+    entry = {"id": f"p{n}", "name": name.strip() or f"Проект {n}", "language": language}
+    more.append(entry)
+    _base_settings().setValue("projects", json.dumps(more, ensure_ascii=False))
+    return entry
+
+
+def rename_project(pid, name):
+    more = project_list()[1:]
+    for p in more:
+        if p["id"] == pid:
+            p["name"] = name.strip() or p["name"]
+    _base_settings().setValue("projects", json.dumps(more, ensure_ascii=False))
 
 
 class PoolSignals(QObject):
@@ -298,15 +343,19 @@ class Timeline(QWidget):
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, settings, extra, parent=None):
+    def __init__(self, settings, extra, parent=None, project_name=""):
         super().__init__(parent)
-        self.setWindowTitle("Настройки")
+        self.setWindowTitle("Настройки" + (f" — {project_name}" if project_name else ""))
+        self.orig = settings
         form = QFormLayout(self)
         self.widgets = {}
+        english = settings.language == "en"
         for f in fields(Settings):
-            if f.name not in SETTING_LABELS:
+            if f.name not in SETTING_LABELS or f.name in (NOT_ENGLISH if english else ONLY_ENGLISH):
                 continue
             label, lo, hi, step = SETTING_LABELS[f.name]
+            if f.name == "only_suitable" and not english:
+                label = "«Вырезать все»: только подходящие (язык, английский, музыка под речью)"
             val = getattr(settings, f.name)
             if isinstance(val, bool):
                 w = QCheckBox()
@@ -317,7 +366,7 @@ class SettingsDialog(QDialog):
                 w.setPlaceholderText("пусто — не искать слова")
                 w.setToolTip("Через запятую. Формы слова находятся сами: video — videos, subscribe — subscribed, "
                              "subscribers.\nЗвёздочка — любое окончание: subscri*. Можно и несколько слов подряд: "
-                             "like and subscribe.")
+                             "like and subscribe.\nУдарения не важны: suscríbete = suscribete.")
             else:
                 w = QDoubleSpinBox()
                 w.setRange(lo, hi)
@@ -350,7 +399,7 @@ class SettingsDialog(QDialog):
             self.out_dir.setText(d)
 
     def _reset(self):
-        default = Settings()
+        default = default_settings(self.orig.language)
         for name, w in self.widgets.items():
             v = getattr(default, name)
             if isinstance(w, QCheckBox):
@@ -361,7 +410,7 @@ class SettingsDialog(QDialog):
                 w.setValue(v)
 
     def values(self):
-        st = Settings()
+        st = replace(self.orig)
         for name, w in self.widgets.items():
             if isinstance(w, QCheckBox):
                 setattr(st, name, w.isChecked())
@@ -926,12 +975,58 @@ COL_WIDTH = [220, 56, 56, 110, 250, 90, 95, 150, 80, 90]
 C_FILE, C_ROW, C_DUR, C_STATUS, C_TC, C_ACC, C_TOPIC, C_FIT, C_TEXT, C_CUT = range(10)
 CELL_MAX = 49000  # a Google Sheets cell holds at most 50 000 characters
 TEXTS_PER_WRITE = 20
-SHORT_WHY = {"НЕ РАЗГОВОР": "не разговор", "НЕ МЕДИЦИНСКАЯ ТЕМА": "не медицина", "МУЗЫКА ПОД РЕЧЬЮ": "музыка"}
+SHORT_WHY = {"НЕ РАЗГОВОР": "не разговор", "НЕ МЕДИЦИНСКАЯ ТЕМА": "не медицина", "МУЗЫКА ПОД РЕЧЬЮ": "музыка",
+             "МНОГО АНГЛИЙСКОГО": "много английского"}
 MUSIC_ASIDE = "музыка под речью"  # results folder's subfolder for files cut before their background music was found
 MATCH_EVERY = 20  # seconds between row searches started by themselves (new files from the downloader)
 CUT_THREADS = 4   # files cut at a time: a cut is mostly waiting (the disk, the table's answer), not the processor
 WAIT_ROW = "ждёт номера строки"       # rows are chosen for the analysis and this file's row is not known yet
 OUT_OF_ROWS = "вне выбранных строк"  # ...and its row is not among them: it waits
+
+
+class ProjectDialog(QDialog):
+    """A new project: its name and the language spoken in its videos."""
+
+    def __init__(self, parent=None, current=None):
+        super().__init__(parent)
+        self.setWindowTitle("Новый проект")
+        form = QFormLayout(self)
+        note = QLabel("У проекта свои настройки, таблица, папка загрузок и список файлов. Старые проекты "
+                      "остаются как были — между ними можно переключаться.")
+        note.setWordWrap(True)
+        form.addRow(note)
+        self.name = QLineEdit()
+        self.name.setPlaceholderText("например: Испанский — Лос-Анджелес")
+        form.addRow("Название", self.name)
+        self.language = QComboBox()
+        for code, name in LANGUAGES.items():
+            self.language.addItem(name, code)
+        self.language.setCurrentIndex(self.language.findData("es"))
+        form.addRow("Язык видео", self.language)
+        self.hint = QLabel("")
+        self.hint.setWordWrap(True)
+        form.addRow(self.hint)
+        self.same_sheet = QCheckBox(f"Та же Google Таблица, что в проекте «{current}»" if current else "")
+        self.same_sheet.setToolTip("Например, две половины одной таблицы: в каждом проекте свои строки "
+                                   "(«4K Video Downloader+…» → «Анализировать только строки»)")
+        self.same_sheet.setVisible(bool(current))
+        form.addRow(self.same_sheet)
+        self.language.currentIndexChanged.connect(self._hint)
+        self._hint()
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+
+    def _hint(self):
+        self.hint.setText("Проверки как раньше: британский акцент, медицинская тема, разговор."
+                          if self.language.currentData() == "en" else
+                          "Любой акцент, любая тема и формат. Проверяется, что говорят на этом языке; куски на "
+                          "английском вырезаются, а если английского много — видео не подходит. Музыка, паузы и "
+                          "слова про канал вырезаются как раньше.")
+
+    def values(self):
+        return self.name.text().strip(), self.language.currentData()
 
 
 class MainWindow(QMainWindow):
@@ -945,17 +1040,26 @@ class MainWindow(QMainWindow):
     def auto_analyze(self, on):
         self.watch_action = "analyze" if on else "add"
 
-    def __init__(self):
+    def __init__(self, project=None):
         super().__init__()
+        projects = project_list()
+        pid = (_base_settings().value("project", "") or "") if project is None else project
+        self.project = next((p for p in projects if p["id"] == pid), projects[0])
+        self.switch_to = None  # the project to open once this window has closed
         self.setWindowTitle(f"VidAudCont {__version__} — вырезка пауз, музыки и лишнего")
         self.resize(1320, 820)
         self.setAcceptDrops(True)
         self.items = {}   # fid -> dict(path, status, result, text, cut)
         self.next_id = 1
         self.current = None
-        self.qs = QSettings("VidAudCont", "VidAudCont")
-        self.settings = Settings(**{k: v for k, v in json.loads(self.qs.value("settings", "{}")).items()
-                                    if k in Settings.__dataclass_fields__})
+        pid = self.project["id"]
+        self.qs = _base_settings() if not pid else QSettings("VidAudCont", "VidAudCont-" + pid)
+        self.data_dir = app_data_dir() if not pid else os.path.join(app_data_dir(), "projects", pid)
+        os.makedirs(self.data_dir, exist_ok=True)
+        self.settings = replace(default_settings(self.project["language"]),
+                                **{k: v for k, v in json.loads(self.qs.value("settings", "{}") or "{}").items()
+                                   if k in Settings.__dataclass_fields__})
+        self.settings.language = self.project["language"]
         self.extra = json.loads(self.qs.value("extra", "{}")) or {"out_dir": "", "suffix": "_cut"}
         self.sheet_cfg = json.loads(self.qs.value("sheet", "{}") or "{}")
         self.sheet_rows = {}  # row -> {id, link, cuts, note} as last read from the table
@@ -1022,6 +1126,7 @@ class MainWindow(QMainWindow):
 
         self._build_ui()
         self._restore_session()
+        self._update_hours()
         self._resume()
 
     # ------------------------------------------------------------------ UI
@@ -1037,6 +1142,25 @@ class MainWindow(QMainWindow):
             tb.addAction(a)
             return a
 
+        self.project_button = QToolButton()
+        self.project_button.setText("Проект: " + self.project["name"] + " ▾")
+        self.project_button.setToolTip("Свои настройки, таблица, папки и список файлов у каждого проекта")
+        self.project_button.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.project_button)
+        group = QActionGroup(menu)
+        for p in project_list():
+            a = menu.addAction(f"{p['name']}  ({LANGUAGES.get(p['language'], p['language'])})")
+            a.setCheckable(True)
+            a.setChecked(p["id"] == self.project["id"])
+            group.addAction(a)
+            a.triggered.connect(lambda _=False, pid=p["id"]: self.switch_project(pid))
+        menu.addSeparator()
+        menu.addAction("Новый проект…", self.new_project)
+        if self.project["id"]:
+            menu.addAction("Переименовать этот проект…", self.rename_this_project)
+        self.project_button.setMenu(menu)
+        tb.addWidget(self.project_button)
+        tb.addSeparator()
         act("Добавить файлы…", self.add_files_dialog)
         act("Добавить папку…", self.add_folder_dialog)
         act("Убрать из списка", self.remove_selected)
@@ -1060,6 +1184,9 @@ class MainWindow(QMainWindow):
         split = QSplitter(Qt.Horizontal)
         self.table = QTableWidget(0, len(COLS))
         self.table.setHorizontalHeaderLabels(COLS)
+        if self.settings.language != "en":  # these two columns show the language and the English instead
+            self.table.setHorizontalHeaderItem(C_ACC, QTableWidgetItem("Язык"))
+            self.table.setHorizontalHeaderItem(C_TOPIC, QTableWidgetItem("Английский"))
         self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.DoubleClicked | QAbstractItemView.EditKeyPressed)
         self.table.verticalHeader().setVisible(False)
@@ -1164,6 +1291,10 @@ class MainWindow(QMainWindow):
         self.progress.setVisible(False)
         self.status_text = QLabel("")
         self.statusBar().addWidget(self.status_text, 1)
+        self.hours = QLabel("")
+        self.hours.setToolTip("Сколько останется речи после вырезки: в уже вырезанных файлах и в подходящих, "
+                              "которые ещё не вырезаны")
+        self.statusBar().addPermanentWidget(self.hours)
         self.statusBar().addPermanentWidget(self.progress)
         self._show_details(None)
 
@@ -1285,6 +1416,21 @@ class MainWindow(QMainWindow):
         t_item = self.table.item(r, C_TOPIC)
         t_item.setText("" if not topic else ("медицинская" if topic.get("medical") else "проверьте"))
         t_item.setForeground(QColor("#2e7d32") if topic and topic.get("medical") else QColor("#ef6c00"))
+        lang = res.get("language")
+        if lang:  # a project in another language: the language and the English in place of accent and topic
+            share = lang.get("target_share")
+            acc_item.setText(f"{LANGUAGES.get(lang['target'], lang['target'])[:3]}. {share:.0%}" if share is not None
+                             else "")
+            acc_item.setToolTip("Доля речи на языке проекта" + (
+                "; ещё слышно: " + ", ".join(f"{k} {v:.0%}" for k, v in lang["other"].items()) if lang.get("other")
+                else ""))
+            acc_item.setForeground(QColor("#2e7d32") if share is not None and share >= 0.5 else QColor("#c62828"))
+            eng = lang.get("english_share", 0.0)
+            t_item.setText(f"{eng:.0%}, кусков {lang.get('english_n', 0)}" if lang.get("english_n") else "нет")
+            t_item.setToolTip(f"Английская речь: {eng:.1%} речи, кусков {lang.get('english_n', 0)}"
+                              + (f" ({lang['english_per_10min']} на 10 мин речи)" if lang.get("english_per_10min")
+                                 else "") + f"; вырезано: {len(lang.get('found') or [])}")
+            t_item.setForeground(QColor("#2e7d32") if not lang.get("english_n") else QColor("#ef6c00"))
         fit_item = self.table.item(r, C_FIT)
         why = suitability(res, self.settings.dialogue) if res else None
         if it.get("skip"):
@@ -1434,6 +1580,20 @@ class MainWindow(QMainWindow):
         elif it is not None and it.get("cut") and word_list(self.settings.words) and not self._words_done(res):
             out.append("<b>Слова из списка:</b> файл вырезан раньше, чем их стали искать. Чтобы убрать и их, нажмите "
                        "«Анализировать» и вырежьте файл заново.")
+        lang = res.get("language")
+        if lang and lang.get("target_share") is not None:
+            name = LANGUAGES.get(lang["target"], lang["target"])
+            good = lang["target_share"] >= 0.5
+            out.append(f"<b>Язык:</b> <span style='color:{'#2e7d32' if good else '#c62828'}'>{name} "
+                       f"{lang['target_share']:.0%} речи</span>" + ("" if good else f" — <b>не {name}</b>"))
+            found = lang.get("found") or []
+            if lang.get("english_n"):
+                out.append(f"<b>Английский:</b> {lang['english_share']:.1%} речи, кусков {lang['english_n']}"
+                           + (f" ({lang['english_per_10min']} на 10 мин речи)" if lang.get("english_per_10min") else "")
+                           + (" — вырезаются: " + ", ".join(f"{fmt_time(x['start'])}–{fmt_time(x['end'], floor=True)}"
+                                                           for x in found) if found else " — короткие, не вырезаются"))
+            else:
+                out.append("<b>Английский:</b> не найден")
         acc = res.get("accent")
         if acc:
             groups = ", ".join(f"{k} {v:.0%}" for k, v in acc["groups"].items())
@@ -1651,8 +1811,48 @@ class MainWindow(QMainWindow):
 
     def _update_title(self):
         spec = (getattr(self, "work_spec", "") or "").strip()
-        self.setWindowTitle(f"VidAudCont {__version__} — " + (f"анализ только строк {spec}" if spec
-                                                              else "вырезка пауз, музыки и лишнего"))
+        name = f"{self.project['name']} — " if self.project["id"] else ""
+        self.setWindowTitle(f"VidAudCont {__version__} — {name}" + (f"анализ только строк {spec}" if spec
+                                                                     else "вырезка пауз, музыки и лишнего"))
+
+    # ------------------------------------------------------------------ projects
+    def switch_project(self, pid):
+        """Closes this window (the list is saved, the work stops) and opens the project's own."""
+        if pid == self.project["id"]:
+            return
+        busy = len(self._analysis_pending) + len(self._text_pending)
+        if busy and QMessageBox.question(
+                self, "Другой проект", f"Сейчас в работе файлов: {busy}. Работа остановится и продолжится, когда "
+                "вы вернётесь в этот проект. Переключиться?") != QMessageBox.Yes:
+            self._mark_project()
+            return
+        _base_settings().setValue("project", pid)
+        self.switch_to = pid
+        self.close()
+
+    def _mark_project(self):
+        for a in self.project_button.menu().actions():
+            if a.isCheckable():
+                a.setChecked(a.text().startswith(self.project["name"] + "  ("))
+
+    def new_project(self):
+        dlg = ProjectDialog(self, self.project["name"] if self.sheet_cfg.get("url") else None)
+        if not dlg.exec():
+            return
+        name, language = dlg.values()
+        entry = add_project(name or ("Испанский" if language == "es" else "Новый проект"), language)
+        if dlg.same_sheet.isChecked():  # the connection as it is: setting it up again would change the key
+            QSettings("VidAudCont", "VidAudCont-" + entry["id"]).setValue("sheet", json.dumps(self.sheet_cfg))
+        self.switch_project(entry["id"])
+
+    def rename_this_project(self):
+        from PySide6.QtWidgets import QInputDialog
+        name, ok = QInputDialog.getText(self, "Название проекта", "Название:", text=self.project["name"])
+        if ok and name.strip():
+            rename_project(self.project["id"], name)
+            self.project["name"] = name.strip()
+            self.project_button.setText("Проект: " + self.project["name"] + " ▾")
+            self._update_title()
 
     def _check_texts(self):
         """Every video with a row (of the chosen rows) is transcribed, fitting or not; the second copy of a video
@@ -1771,11 +1971,39 @@ class MainWindow(QMainWindow):
         probability kept with the analysis, phrases with the listed words found before)."""
         res = it["result"]
         base = res.setdefault("base_cuts", res["cuts"])
+        lang = res.get("language")
+        if lang and lang.get("pieces") is not None:  # the English stretches again: their settings may have changed
+            times = self._load_words(it) if (self.settings.english_cut and lang.get("pieces")) else None
+            found, summary = language_check(lang["pieces"], self.settings, times)
+            lang.update(summary, found=found, english_unfit=self.settings.english_unfit, params=self._lang_params())
         res["cuts"], bg, share = final_cuts(base, res["duration"], self.settings, res.get("music_per_second"),
-                                            res.get("segments"), (res.get("words") or {}).get("found") or [])
+                                            res.get("segments"), (res.get("words") or {}).get("found") or [],
+                                            (lang or {}).get("found") or [])
         res["timecodes"] = format_cuts([(c["start"], c["end"]) for c in res["cuts"]], res["duration"])
         res["bg_music"] = {"thr": self.settings.bg_music_thr if self.settings.bg_music else None, "found": bg,
                            "share": share}
+
+    def _lang_params(self):
+        st = self.settings
+        return [st.english_cut, st.english_min, st.english_unfit]
+
+    def _check_language(self):
+        """Other English settings: files not cut yet get their English cuts and verdict again (no new analysis)."""
+        changed = 0
+        for fid, it in self.items.items():
+            res = it.get("result") or {}
+            lang = res.get("language")
+            if it.get("cut") or not lang or lang.get("params") == self._lang_params():
+                continue
+            before = res.get("timecodes")
+            self._recompute_cuts(it)
+            changed += res["timecodes"] != before
+            self._refresh_row(fid)
+            if fid == self.current:
+                self._show_details(fid)
+        if changed:
+            self._save_session()
+        return changed
 
     def _music_done(self, res):
         return "bg_music" in res and res["bg_music"].get("thr") == \
@@ -2766,7 +2994,7 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ settings, export, session
     def open_settings(self):
-        dlg = SettingsDialog(self.settings, self.extra, self)
+        dlg = SettingsDialog(self.settings, self.extra, self, self.project["name"] if self.project["id"] else "")
         if dlg.exec():
             self.settings, self.extra = dlg.values()
             self.qs.setValue("settings", json.dumps(asdict(self.settings)))
@@ -2775,6 +3003,7 @@ class MainWindow(QMainWindow):
             for fid in self.items:  # "Подходит" depends on which checks are on
                 self._refresh_row(fid)
             self._check_music()  # another sensitivity to background music: timecodes again
+            self._check_language()  # other English settings: English cuts and verdict again
             self._check_dialogues()
             self._check_words()  # another list of words: files not cut yet get their timecodes again
             self.status_text.setText("Настройки сохранены. Новые пороги применятся при следующем анализе.")
@@ -2832,7 +3061,7 @@ class MainWindow(QMainWindow):
             log_event(f"не удалось сохранить расшифровку: {e!r}")
 
     def _seen_file(self):
-        return os.path.join(app_data_dir(), "seen_files.json")
+        return os.path.join(self.data_dir, "seen_files.json")
 
     def _load_seen(self):
         try:
@@ -2868,7 +3097,7 @@ class MainWindow(QMainWindow):
             log_event(f"не удалось сохранить список уже взятых файлов: {e!r}")
 
     def _session_file(self):
-        return os.path.join(app_data_dir(), "session.json")
+        return os.path.join(self.data_dir, "session.json")
 
     def _save_session(self):
         """Written a few seconds later, once for many changes in a row (see _write_session)."""
@@ -2895,8 +3124,49 @@ class MainWindow(QMainWindow):
             return "расшифровано" if it.get("full_text") is not None else "только расшифровка"
         return "ожидает анализа"
 
+    def clean_time(self):
+        """(seconds left after the cuts in the files cut, their number, seconds in the fitting files not cut yet,
+        their number). The second copy of a video and files cut whole count for nothing."""
+        done = ready = 0.0
+        n_done = n_ready = 0
+        for it in self.items.values():
+            res = it.get("result")
+            if not res or it.get("skip"):
+                continue
+            dur = res["duration"]
+            cut = it.get("cut")
+            try:
+                if cut:
+                    if cut.get("empty"):
+                        continue
+                    cuts = parse(cut.get("timecodes") or self._cuts_for(it)[1], dur)
+                elif suitability(res, self.settings.dialogue) == []:
+                    cuts = self._cuts_for(it)[0]
+                else:
+                    continue
+            except ValueError:
+                continue
+            kept = dur - sum(min(e, dur) - s for s, e in cuts)
+            if cut:
+                done, n_done = done + kept, n_done + 1
+            else:
+                ready, n_ready = ready + kept, n_ready + 1
+        return done, n_done, ready, n_ready
+
+    def _update_hours(self):
+        def hm(sec):
+            h, m = divmod(int(round(sec / 60)), 60)
+            return f"{h} ч {m:02d} мин"
+        done, n_done, ready, n_ready = self.clean_time()
+        goal = float(self.qs.value("hours_goal", 0 if self.settings.language == "en" else 50) or 0)
+        text = f"Чистое время: вырезано {hm(done)}" + (f" из {goal:g} ч" if goal else "") + f" (файлов: {n_done})"
+        if n_ready:
+            text += f", подходит и ждёт вырезки ещё {hm(ready)} (файлов: {n_ready})"
+        self.hours.setText(text)
+
     def _write_session(self):
         self.save_timer.stop()
+        self._update_hours()
         data = []
         for r in range(self.table.rowCount()):
             it = self.items[self.table.item(r, C_FILE).data(Qt.UserRole)]

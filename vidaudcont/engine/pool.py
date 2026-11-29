@@ -67,6 +67,7 @@ def _worker_main(conn, threads):
                 segs = job.get("segments") or speech_segments(models, wav)
                 conn.send(("progress", 0.08, "расшифровка"))
                 out = transcribe_full(models, wav, segs, words=bool(job.get("words")),
+                                      language=(job.get("settings") or {}).get("language", "en"),
                                       progress=lambda f: conn.send(("progress", 0.08 + 0.92 * f, "расшифровка")))
                 # words: with the time of each word too, to cut the phrases with listed words
                 res = {"text": out[0], "word_times": out[1]} if job.get("words") else {"text": out}

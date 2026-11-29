@@ -58,6 +58,11 @@ def run_gui(files=()):
     if files:
         w.add_paths(list(files))
     code = app.exec()
+    while w.switch_to is not None:  # another project chosen: its window, in the same program
+        w.deleteLater()
+        w = MainWindow(w.switch_to)
+        w.show()
+        code = app.exec()
     applog.clean_exit()
     lock.unlock()
     return code
@@ -120,6 +125,15 @@ def selftest(out_json=None, gui=False):
         m = Models()
         full = transcribe_full(m, load_audio(src, 16000), r["segments"])
         check("полная расшифровка", "carrot" in full.lower() and len(full) > 200, full[:120])
+        # projects in other languages: the language of each piece of speech, the multilingual Whisper
+        from .engine.analyzer import default_settings, language_check, language_pieces
+        wav = load_audio(src, 16000)
+        pieces = language_pieces(m, wav, r["segments"])
+        eng, summary = language_check(pieces, default_settings("es"))
+        check("язык речи (испанские проекты: английский клип узнан)", summary["english_share"] >= 0.6 and eng,
+              {k: summary[k] for k in ("english_share", "target_share", "other")})
+        multi = transcribe_full(m, wav, r["segments"], language="es", words=True)
+        check("многоязычная расшифровка (испанские проекты)", len(multi[0]) > 100 and multi[1], multi[0][:120])
 
         from dataclasses import asdict
 
@@ -208,6 +222,7 @@ def main(argv=None):
     ap.add_argument("--transcribe-clips", nargs=2, metavar=("CLIPS_NPZ", "OUT_JSON"), help=argparse.SUPPRESS)
     ap.add_argument("--threads", type=int, default=0, help=argparse.SUPPRESS)
     ap.add_argument("--words", action="store_true", help=argparse.SUPPRESS)  # with --transcribe-clips: word times too
+    ap.add_argument("--language", default="en", help=argparse.SUPPRESS)  # ... and the language spoken
     a = ap.parse_args(argv)
 
     if a.transcribe_clips:  # helper process: Whisper only, torch is never imported here
@@ -217,9 +232,9 @@ def main(argv=None):
         src, dst = a.transcribe_clips
         with np.load(src) as z:
             clips = [z[k] for k in sorted(z.files, key=lambda k: int(k.split("_")[1]))]
-        model = load_whisper(resources.models_dir(), a.threads or max(1, (os.cpu_count() or 2) - 1))
+        model = load_whisper(resources.models_dir(), a.threads or max(1, (os.cpu_count() or 2) - 1), a.language)
         with open(dst, "w", encoding="utf-8") as f:
-            json.dump(transcribe(model, clips, words=a.words), f, ensure_ascii=False)
+            json.dump(transcribe(model, clips, words=a.words, language=a.language), f, ensure_ascii=False)
         return 0
 
     if a.selftest or a.selftest_gui:
