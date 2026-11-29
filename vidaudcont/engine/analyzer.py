@@ -579,6 +579,9 @@ KIND_ENGLISH = "речь на английском"
 ENGLISH_SYSTEMATIC = 6  # English stretches per 10 min of speech from which the recording does not fit either
 # VoxLingua hears British English mostly as Welsh (cy: 0.73-0.99 on the English recordings), at times as Scots
 ENGLISH_LABELS = ("en", "cy", "sco")
+# ... and Spanish, Spain's above all, often as Galician, Catalan or Basque (Cádiz: es 254, gl 76, ca 55, eu 14 of 420
+# pieces): pieces heard as these count for the language of the project
+LANG_FAMILY = {"es": ("es", "gl", "ca", "eu", "ast", "oc")}
 
 
 def language_windows(segs):
@@ -640,7 +643,8 @@ def language_check(pieces, st, word_times=None):
         return [], {"speech": 0.0, "target_share": None, "english_share": 0.0, "english_n": 0, "other": {}}
     target = st.language
     votes = Counter(p[4] for p in pieces)
-    target_sec = sum(e - s for s, e, _, _, top, _ in pieces if top == target)
+    family = LANG_FAMILY.get(target, (target,))
+    target_sec = sum(e - s for s, e, _, _, top, _ in pieces if top in family)
     votes = Counter("en" if top in ENGLISH_LABELS else top for top in votes.elements())
     eng = english_stretches(pieces)
     eng_sec = sum(e - s for s, e, pen, pes, _, _ in pieces if pen > pes and pen >= 0.5)  # without the pauses
@@ -650,7 +654,7 @@ def language_check(pieces, st, word_times=None):
             if e - s >= st.english_min:
                 s, e = _word_bounds(word_times, s, e)
                 cuts.append({"start": s, "end": e, "reason": KIND_ENGLISH})
-    other = {k: round(v / len(pieces), 2) for k, v in votes.most_common(4) if k not in (target, "en")}
+    other = {k: round(v / len(pieces), 2) for k, v in votes.most_common(4) if k not in family and k != "en"}
     return cuts, {"speech": round(speech, 1), "target_share": round(target_sec / speech, 3),
                   "english_share": round(eng_sec / speech, 3), "english_n": len(eng),
                   "english_per_10min": round(len(eng) / max(speech / 600, 1e-9), 1) if speech >= 60 else None,

@@ -73,3 +73,11 @@ def test_spanish_words_are_found_without_their_accents():
     assert [f["word"] for f in found] == ["Suscribete", "Dale like", "vídeos"]  # "canal": in the same phrase
     assert found[0]["start"] == 0.0 and found[0]["end"] >= 2.5
     assert Settings().language == "en"
+
+
+def test_spanish_heard_as_galician_or_catalan_counts_as_spanish():
+    st = default_settings("es")
+    tops = ["es"] * 5 + ["gl"] * 3 + ["ca"] * 2
+    pieces = [piece(3.0 * i, 3.0 * i + 3.0, 0.0, 0.4, top) for i, top in enumerate(tops * 10)]
+    _, summary = language_check(pieces, st)
+    assert summary["target_share"] == 1.0 and summary["other"] == {}
