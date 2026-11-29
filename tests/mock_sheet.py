@@ -18,6 +18,7 @@ class MockSheet:
         self.version = 3
         self.requests = 0
         self.fail_gets = self.fail_posts = 0  # answer that many next requests with Google's 404 page
+        self.fail_row = None  # ... or every write to this row
         server = self
 
         class H(BaseHTTPRequestHandler):
@@ -57,6 +58,9 @@ class MockSheet:
                 server.requests += 1
                 if server.fail_posts > 0:
                     server.fail_posts -= 1
+                    return self._not_found()
+                if server.fail_row is not None and any(u.get("row") == server.fail_row
+                                                       for u in payload.get("updates") or []):
                     return self._not_found()
                 token = str(len(server.pending) + len(server.writes) + 1)
                 server.pending[token] = server.handle(payload)

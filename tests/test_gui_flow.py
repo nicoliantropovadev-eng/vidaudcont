@@ -110,15 +110,16 @@ def test_sheet_rows_cut_all_and_write_back(tmp_path, monkeypatch):
         shutil.copy(resources.asset("selftest.m4a"), stray)
         lost = w._add_item(stray, {"status": "готово", "result": w.items[three]["result"]})
         rowed = [fid for fid in w.items if fid != lost]
-        sheet.fail_posts = 5                 # the first write fails all 5 attempts, the others go through
-        w.cut_all()
+        sheet.fail_row = 7                   # every write of row 7 fails (4 files are cut at a time: a count of
+        w.cut_all()                          # failed requests would be shared between them)
         wait(app, lambda: all(w.items[f].get("cut") for f in rowed) and w.worker.pending == 0, timeout=600)
         out = src_dir / "готово"
         assert sorted(os.listdir(out)) == ["7.m4a", "8.m4a", "9.m4a"]
         assert w.items[lost]["cut"] is None and not os.path.exists(src_dir / "Неизвестное видео_cut.m4a")
         failed = w._unwritten()
         assert len(failed) == 1 and "таблица: ошибка" in w.items[failed[0]]["status"]
-        assert sheet.cell(w.items[failed[0]]["row"], 4) == ""
+        assert w.items[failed[0]]["row"] == 7 and sheet.cell(7, 4) == ""
+        sheet.fail_row = None
         w.cut_all()                          # writes the missing row, cuts nothing again
         wait(app, lambda: not w._unwritten() and w.net.pending == 0)
         assert "в таблице ✓" in w.items[failed[0]]["status"]
