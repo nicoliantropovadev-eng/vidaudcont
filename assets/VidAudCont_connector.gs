@@ -12,7 +12,8 @@
  * Ключ ниже защищает таблицу: без него запросы отклоняются. Не публикуйте его.
  */
 const KEY = '__VIDAUDCONT_KEY__';
-const VERSION = 3;  // 2: row colours (rows marked red are skipped); 3: transcripts one after another
+const VERSION = 4;  // 2: row colours (rows marked red are skipped); 3: transcripts one after another;
+                    // 4: finished and rejected videos listed on sheets of their own (action 'log')
 
 function doGet(e) {
   return handle_(e && e.parameter ? e.parameter : {});
@@ -31,6 +32,15 @@ function doPost(e) {
 function handle_(p) {
   if (!p || p.key !== KEY) return out_({ok: false, error: 'wrong key'});
   const ss = SpreadsheetApp.getActiveSpreadsheet();
+  if (p.action === 'log') {
+    const lk = LockService.getScriptLock();
+    lk.waitLock(30000);
+    try {
+      return out_(log_(ss, p));
+    } finally {
+      lk.releaseLock();
+    }
+  }
   const sh = p.sheet ? ss.getSheetByName(p.sheet) : ss.getSheets()[0];
   if (!sh) return out_({ok: false, error: 'no sheet: ' + p.sheet});
   const cols = {link: Number(p.link_col || 3), cuts: Number(p.cuts_col || 4), note: Number(p.note_col || 5)};
@@ -130,6 +140,57 @@ function handle_(p) {
   } finally {
     lock.releaseLock();
   }
+}
+
+/**
+ * Finished (or rejected) videos, one row each, on the sheet p.target (made if missing). The header is found by its
+ * first cell (for example "Nr.") in the first 30 rows, or written into an empty sheet; empty header cells are
+ * filled, filled ones kept. A video already on the sheet (by its YouTube id in the "Link" column) is not added
+ * again. The first column numbers the rows: 1, 2, 3…
+ */
+function log_(ss, p) {
+  const header = p.header || [];
+  const linkIdx = Math.max(0, header.indexOf(p.link_header || 'Link'));
+  let sh = ss.getSheetByName(p.target);
+  if (!sh) sh = ss.insertSheet(p.target, ss.getSheets().length);
+  const last = sh.getLastRow();
+  const width = Math.max(header.length, sh.getLastColumn(), 1);
+  const vals = last > 0 ? sh.getRange(1, 1, last, width).getDisplayValues() : [];
+  let hrow = 0;
+  for (let i = 0; i < Math.min(vals.length, 30); i++) {
+    if (String(vals[i][0]).trim().toLowerCase() === String(header[0]).trim().toLowerCase()) { hrow = i + 1; break; }
+  }
+  if (!hrow) {
+    hrow = last + 1;
+    sh.getRange(hrow, 1, 1, header.length).setValues([header]);
+  } else {
+    header.forEach(function (h, j) {
+      if (!String(vals[hrow - 1][j] || '').trim()) sh.getRange(hrow, j + 1).setValue(h);
+    });
+  }
+  const have = {};
+  let nr = 0;
+  for (let i = hrow; i < vals.length; i++) {
+    const m = LINK_RE.exec(String(vals[i][linkIdx] || ''));
+    if (m) have[m[1]] = i + 1;
+    const n = parseInt(String(vals[i][0]), 10);
+    if (n > nr) nr = n;
+  }
+  let next = Math.max(sh.getLastRow(), hrow) + 1;
+  const written = [];
+  (p.entries || []).forEach(function (e) {
+    if (have[e.id]) { written.push({id: e.id, row: have[e.id], nr: null}); return; }
+    nr += 1;
+    const cells = [nr].concat((e.cells || []).map(String));
+    const r = sh.getRange(next, 1, 1, cells.length);
+    r.setNumberFormat('@');
+    r.setValues([cells.map(String)]);
+    have[e.id] = next;
+    written.push({id: e.id, row: next, nr: nr});
+    next += 1;
+  });
+  SpreadsheetApp.flush();
+  return {ok: true, version: VERSION, sheet: sh.getName(), written: written};
 }
 
 const LINK_RE = /(?:[?&]v=|youtu\.be\/|\/shorts\/|\/embed\/)([A-Za-z0-9_-]{11})/;

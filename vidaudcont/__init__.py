@@ -2,7 +2,7 @@
 import os
 import sys
 
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 
 # torch and CTranslate2 each bundle Intel's OpenMP runtime (Windows, Intel Macs); loading the
 # second copy aborts the process unless this is set before either library is imported

@@ -1067,7 +1067,7 @@ def test_transcripts_go_one_after_another(tmp_path, monkeypatch):
         w = MainWindow()
         w.sheet_cfg = {"url": sheet.url, "key": "k", "text_sheet": "Расшифровки"}
         w._after_fresh_rows(lambda: None)
-        wait(app, lambda: w.sheet_version == 3 and w.net.pending == 0)
+        wait(app, lambda: (w.sheet_version or 0) >= 3 and w.net.pending == 0)
         fids = []
         for name, row in (("один.m4a", 2), ("два.m4a", 3)):
             shutil.copy(resources.asset("selftest.m4a"), tmp_path / name)
@@ -1155,3 +1155,77 @@ def test_a_spanish_project_beside_the_english_one(tmp_path, monkeypatch):
     assert back.settings.language == "en" and back.settings.accent
     assert [p["name"] for p in project_list()] == ["Английский — медицина", "Испанский — ЛА"]
     back.close()
+
+
+def test_the_full_cycle_new_link_to_4k_then_cut_and_listed_by_itself(tmp_path, monkeypatch):
+    """A watched table: new links go to the clipboard for 4K, a batch at a time; downloaded files are analysed and,
+    with «auto_cut», cut (fitting) or noted (not fitting) by themselves; the finished ones are listed on "Sheet", the
+    rejected ones on "Брак", each once."""
+    from vidaudcont.gui import main_window as M
+
+    from .mock_sheet import MockSheet
+    app = QApplication.instance() or QApplication([])
+    fresh_app_state()
+    monkeypatch.setattr(QMessageBox, "warning", lambda *a, **k: pytest.fail(f"error dialog: {a[2] if len(a) > 2 else a}"))
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: pytest.fail("no questions in the automatic cycle"))
+    monkeypatch.setattr(QMessageBox, "information", lambda *a, **k: None)
+    copied = []
+
+    class Clip:
+        def setText(self, t):
+            copied.append(t)
+
+        def text(self):
+            return copied[-1] if copied else ""
+    monkeypatch.setattr(M, "clipboard", lambda: Clip())
+    monkeypatch.setattr(M, "LINKS_BATCH", 2)
+    link = "https://www.youtube.com/watch?v="
+    grid = [[link + "AAAAAAAAAA1", "", ""], [link + "BBBBBBBBBB2", "", ""], [link + "CCCCCCCCCC3", "", ""]]
+    sheet = MockSheet(grid, key="k", sheets={"es-la-9": grid})
+    try:
+        entry = M.add_project("Испанский — тест", "es")
+        w = M.MainWindow(entry["id"])
+        assert w.settings.auto_cut
+        w.settings.words = ""
+        w.sheet_cfg = {"url": sheet.url, "key": "k", "sheet": "es-la-9", "link_col": "A", "cuts_col": "B",
+                       "note_col": "C", "write_note": True, "done_sheet": "Sheet", "reject_sheet": "Брак",
+                       "watch_links": True, "links_batch": 2}
+        w._after_fresh_rows(lambda: None)                       # the table is looked at
+        wait(app, lambda: copied, timeout=60)
+        assert copied[-1] == "https://www.youtube.com/watch?v=AAAAAAAAAA1\nhttps://www.youtube.com/watch?v=BBBBBBBBBB2"
+        assert w._links_notice is not None and "Новые ссылки для 4K Video Downloader+: 2" in w._links_notice.label.text()
+        w._offer_new_links()                                    # not downloaded yet: the same batch, not the next one
+        assert len(copied) == 1
+
+        # "downloaded": two files with their rows; made-up results (Spanish / mostly English)
+        base = {"duration": 76.0, "speech_ratio": 0.8, "timecodes": "start-0:06", "segments": [[6.0, 70.0]],
+                "hints": [], "cuts": [{"start": 0.0, "end": 6.0, "reasons": ["тишина"]}], "transcript": "",
+                "speech_db": -20.0, "accent": None, "topic": None, "dialogue": None,
+                "bg_music": {"thr": 0.1, "found": [], "share": 0.0}}
+        lang = {"target": "es", "target_share": 0.95, "english_share": 0.0, "english_n": 0, "english_unfit": 10.0,
+                "other": {}, "found": [], "pieces": None}
+        for name, row, res in (("uno.m4a", 1, dict(base, language=lang)),
+                               ("dos.m4a", 2, dict(base, language=dict(lang, target_share=0.02, english_share=0.9)))):
+            shutil.copy(resources.asset("selftest.m4a"), tmp_path / name)
+            w._add_item(str(tmp_path / name), {"status": "готово", "result": res, "row": row, "row_how": "вручную"})
+        w._auto_cut_soon()
+        wait(app, lambda: all(it.get("logged") for it in w.items.values()), timeout=300)
+        done, rej = sheet.logs["Sheet"][0], sheet.logs["Брак"][0]
+        assert done["header"] == M.DONE_HEADER and done["cells"][:3] == ["es-la-9", link + "AAAAAAAAAA1", "start-0:06"]
+        assert done["cells"][3].startswith("вырезано 0:06: паузы и тишина 0:06; испанский 95% речи")
+        assert done["cells"][4] == "1" and done["cells"][7] == "1.m4a"
+        assert rej["cells"][:3] == ["es-la-9", link + "BBBBBBBBBB2", "НЕ ИСПАНСКИЙ ЯЗЫК"]
+        assert sheet.cell(1, 2, "es-la-9") == "start-0:06" and sheet.cell(2, 3, "es-la-9") == "НЕ ИСПАНСКИЙ ЯЗЫК"
+        assert os.path.exists(tmp_path / "готово" / "1.m4a")
+        assert len(sheet.logs["Sheet"]) == 1 and len(sheet.logs["Брак"]) == 1
+
+        w._after_fresh_rows(lambda: None)                       # the batch arrived: the next link is offered
+        wait(app, lambda: len(copied) == 2, timeout=60)
+        assert copied[-1] == link + "CCCCCCCCCC3"
+        w._auto_cut_soon()                                      # nothing new: nothing is cut or listed twice
+        w.cut_all(auto=True)
+        app.processEvents()
+        assert len(sheet.logs["Sheet"]) == 1 and len(sheet.logs["Брак"]) == 1
+        w.close()
+    finally:
+        sheet.close()

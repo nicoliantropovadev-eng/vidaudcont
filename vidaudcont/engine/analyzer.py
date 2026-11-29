@@ -71,6 +71,7 @@ class Settings:
     topic: bool = True
     dialogue: bool = True       # tell a conversation (two voices taking turns) from a lecture or a voice-over
     only_suitable: bool = True  # "Cut all" cuts only what passes the checks turned on (accent, topic, conversation)
+    auto_cut: bool = False      # what is analysed is cut (or its note written) at once, without "Cut all"
     threads: int = 0            # processor threads for analysis (0 = half of the logical cores)
     language: str = "en"        # spoken language of the project: "en" (British medical) or "es" (Spanish, any)
     english_cut: bool = True    # not English: stretches of English speech are cut ...
@@ -83,7 +84,8 @@ def default_settings(language="en"):
     the others check only the language (any accent, any topic, any format) and cut other-language stretches."""
     if language == "en":
         return Settings()
-    return Settings(language=language, accent=False, topic=False, dialogue=False, words=WORDS_DEFAULT_ES)
+    return Settings(language=language, accent=False, topic=False, dialogue=False, words=WORDS_DEFAULT_ES,
+                    auto_cut=True)
 
 
 ACCENT_NOTE = {"американский": "АМЕРИКАНСКИЙ АКЦЕНТ", "ирландский": "ИРЛАНДСКИЙ АКЦЕНТ",

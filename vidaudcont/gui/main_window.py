@@ -13,7 +13,7 @@ from dataclasses import asdict, fields, replace
 
 from PySide6.QtCore import QObject, QSettings, QStandardPaths, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import QAction, QActionGroup, QColor, QDesktopServices, QGuiApplication, QPainter, QPen
-from PySide6.QtWidgets import (QAbstractItemView, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLineEdit,
                                QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QPushButton, QSpinBox, QSplitter,
                                QTableWidget, QTableWidgetItem, QToolBar, QToolButton, QVBoxLayout, QWidget)
@@ -57,6 +57,8 @@ SETTING_LABELS = {
     "english_min": ("… от длины, с (английское слово внутри фразы остаётся)", 0.5, 30, 0.5),
     "english_unfit": ("Не подходит, если английского в речи от, %", 1, 100, 1),
     "only_suitable": ("«Вырезать все»: только подходящие по проверкам выше (акцент, тема, разговор)", None, None, None),
+    "auto_cut": ("Вырезать сразу после анализа, без «Вырезать все» (нужна таблица: имя файла — номер строки)",
+                 None, None, None),
 }
 ONLY_ENGLISH = {"accent", "topic", "dialogue"}  # checks of the English medical project
 NOT_ENGLISH = {"english_cut", "english_min", "english_unfit"}  # checks of projects in other languages
@@ -231,6 +233,11 @@ class Worker(QThread):
                 elif kind == "rows":
                     client = SheetClient.from_config(payload["cfg"], retries=2, cancelled=self.cancel_flag.is_set)
                     res = {"rows": client.rows(), "version": client.version}
+                elif kind == "log":  # finished and rejected videos onto sheets of their own
+                    client = SheetClient.from_config(payload["cfg"], cancelled=self.cancel_flag.is_set)
+                    res = {"fids": payload["fids"], "written": {}}
+                    for target, header, entries in payload["groups"]:
+                        res["written"][target] = client.log(target, header, entries)
                 elif kind == "sheet":
                     SheetClient.from_config(payload["cfg"], cancelled=self.cancel_flag.is_set).write(payload["updates"])
                     res = {"sheet": "записано", "updates": payload["updates"], "fids": payload.get("fids", []),
@@ -487,6 +494,27 @@ class SheetDialog(QDialog):
                                    "листа попадёт в строку N этого листа: в A — ссылка, в B — текст. Расшифровываются "
                                    "все видео, и подходящие, и нет")
         form.addRow("Лист для расшифровок", self.text_sheet)
+        self.done_sheet = QLineEdit(self.cfg.get("done_sheet", ""))
+        self.done_sheet.setPlaceholderText("пусто — не записывать")
+        self.done_sheet.setToolTip("Каждое вырезанное видео — строкой на этот лист: номер, лист-источник, ссылка, "
+                                   "таймкоды, что вырезано, чистое время, файл. Лист создаётся сам, если его нет")
+        form.addRow("Лист для готовых", self.done_sheet)
+        self.reject_sheet = QLineEdit(self.cfg.get("reject_sheet", ""))
+        self.reject_sheet.setPlaceholderText("пусто — не записывать")
+        self.reject_sheet.setToolTip("Видео, которые не подошли (музыка, другой язык…), — строкой на этот лист с "
+                                     "причиной. Лист создаётся сам, если его нет")
+        form.addRow("Лист для брака", self.reject_sheet)
+        watch = QHBoxLayout()
+        self.watch_links = QCheckBox("Следить за таблицей: новые ссылки сразу копировать для 4K Video Downloader+, по")
+        self.watch_links.setChecked(self.cfg.get("watch_links", False))
+        self.links_batch = QSpinBox()
+        self.links_batch.setRange(1, 500)
+        self.links_batch.setValue(int(self.cfg.get("links_batch", LINKS_BATCH)))
+        watch.addWidget(self.watch_links)
+        watch.addWidget(self.links_batch)
+        watch.addWidget(QLabel("шт."))
+        watch.addStretch(1)
+        form.addRow(watch)
         self.lang = QLineEdit(self.cfg.get("lang", "ru"))
         self.lang.setMaximumWidth(40)
         self.lang.setToolTip("На каком языке YouTube показывал названия, когда вы скачивали файлы (ru, en, …)")
@@ -535,6 +563,7 @@ class SheetDialog(QDialog):
     def _ping(self):
         """Checked in a background thread: the window stays usable however long Google takes."""
         cfg, text_sheet = self.values(), self.text_sheet.text().strip()
+        logs = cfg.get("done_sheet") or cfg.get("reject_sheet")
         self.b_ping.setEnabled(False)
         self.ping_result.setText("Проверяю связь…")
 
@@ -546,7 +575,9 @@ class SheetDialog(QDialog):
                 if d.get("version", 1) < SCRIPT_VERSION:
                     out += ("<br><span style='color:#c62828'>Код скрипта в таблице старый" +
                             (": программа не видит строки, отмеченные красным" if d.get("version", 1) < COLORS_VERSION
-                             else ": расшифровки пишутся не подряд") +
+                             else ": расшифровки пишутся не подряд" if d.get("version", 1) < TEXTS_VERSION
+                             else ": листы для готовых и брака не заполняются" if logs
+                             else ": листы для готовых и брака (если понадобятся) не заполнятся") +
                             ". Скопируйте код заново, замените его в Apps Script, сохраните, затем «Начать "
                             "развёртывание» → «Управление развёртываниями» → карандаш → Версия: «Новая версия» → "
                             "«Развернуть».</span>")
@@ -574,7 +605,9 @@ class SheetDialog(QDialog):
                     link_col=self.link_col.text().strip() or "C", cuts_col=self.cuts_col.text().strip() or "D",
                     note_col=self.note_col.text().strip() or "E", write_note=self.write_note.isChecked(),
                     overwrite=self.overwrite.isChecked(), lang=self.lang.text().strip() or "ru",
-                    text_sheet=self.text_sheet.text().strip())
+                    text_sheet=self.text_sheet.text().strip(), done_sheet=self.done_sheet.text().strip(),
+                    reject_sheet=self.reject_sheet.text().strip(), watch_links=self.watch_links.isChecked(),
+                    links_batch=self.links_batch.value())
 
 
 class NameCheckDialog(QDialog):
@@ -979,6 +1012,17 @@ SHORT_WHY = {"НЕ РАЗГОВОР": "не разговор", "НЕ МЕДИЦ�
              "МНОГО АНГЛИЙСКОГО": "много английского"}
 MUSIC_ASIDE = "музыка под речью"  # results folder's subfolder for files cut before their background music was found
 MATCH_EVERY = 20  # seconds between row searches started by themselves (new files from the downloader)
+LINKS_EVERY = 180      # seconds between looks at the table for new links (when it is watched)
+LINKS_BATCH = 30       # new links copied for 4K Video Downloader+ at a time
+LINKS_AGAIN = 12 * 3600  # a batch not downloaded after this long: the next one is offered; its links later again
+LINKS_TRIES = 2        # ... at most this many times
+DONE_HEADER = ["Nr.", "Лист", "Link", "Таймкоды", "Пометки", "Строка", "Чистое время", "Длительность", "Файл", "Дата"]
+REJECT_HEADER = ["Nr.", "Лист", "Link", "Причина", "Строка", "Длительность", "Дата"]
+CUT_GROUPS = [  # what was cut, for the note on the sheet of finished videos (the first that fits names a cut)
+    ("английский", ("речь на английском",)), ("слова про канал", ("фраза со словом", "слово «")),
+    ("музыка", ("музыка",)), ("тихая речь", ("тихая речь",)),
+    ("паузы и тишина", ("тишина", "тихие звуки", "нет речи", "шум/другое")),
+    ("обрывки речи", ("короткий кусок между вырезами",))]
 CUT_THREADS = 4   # files cut at a time: a cut is mostly waiting (the disk, the table's answer), not the processor
 WAIT_ROW = "ждёт номера строки"       # rows are chosen for the analysis and this file's row is not known yet
 OUT_OF_ROWS = "вне выбранных строк"  # ...and its row is not among them: it waits
@@ -1105,6 +1149,23 @@ class MainWindow(QMainWindow):
         self.save_timer.setSingleShot(True)
         self.save_timer.setInterval(3000)
         self.save_timer.timeout.connect(self._write_session)
+        self.log_timer = QTimer(self)  # finished / rejected videos onto their sheets: a few at a time
+        self.log_timer.setSingleShot(True)
+        self.log_timer.timeout.connect(self._flush_log)
+        self._log_in_flight = False
+        self.auto_timer = QTimer(self)  # "Cut all" by itself a few seconds after an analysis (auto_cut)
+        self.auto_timer.setSingleShot(True)
+        self.auto_timer.setInterval(4000)
+        self.auto_timer.timeout.connect(lambda: self.cut_all(auto=True))
+        self._noting = set()  # files whose "does not fit" note is on its way to the table
+        self.links_timer = QTimer(self)  # new links in the table, for 4K Video Downloader+
+        self.links_timer.setInterval(LINKS_EVERY * 1000)
+        self.links_timer.timeout.connect(self._poll_links)
+        self._links_notice = None
+        try:
+            self.offered = json.loads(self.qs.value("offered_links", "{}") or "{}")  # id -> [time, times offered]
+        except ValueError:
+            self.offered = {}
         self.watch_timer = QTimer(self)
         self.watch_timer.setInterval(4000)
         self.watch_timer.timeout.connect(self._scan_watch)
@@ -1352,7 +1413,8 @@ class MainWindow(QMainWindow):
               "row": None, "row_how": ""}
         if state:
             it.update({k: state.get(k) for k in ("status", "result", "text", "cut", "row", "row_how", "noted", "skip",
-                                                 "full_text", "text_written", "text_only", "recut")
+                                                 "full_text", "text_written", "text_only", "recut", "logged",
+                                                 "log_pending")
                        if k in state and state.get(k) is not None})
         self.items[fid] = it
         self._loading = True
@@ -2072,6 +2134,10 @@ class MainWindow(QMainWindow):
         if self.sheet_cfg.get("url") and any(not it.get("row") and it.get("row_how") != "вручную"
                                              for it in self.items.values()):
             self.find_rows(quiet=True)
+        if any(it.get("log_pending") for it in self.items.values()):
+            self._after_fresh_rows(lambda: self.log_timer.start(1000))  # their rows' links come with the table
+        self._start_links_watch()
+        self._auto_cut_soon()
 
     def cut_current(self):
         it = self.items.get(self.current)
@@ -2101,10 +2167,16 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------------ Google Sheet
     def open_sheet(self):
-        dlg = SheetDialog(self.sheet_cfg, self)
+        cfg = dict(self.sheet_cfg)
+        if self.settings.language != "en":  # the Spanish table: finished videos to "Sheet", rejected to "Брак"
+            for k, v in (("done_sheet", "Sheet"), ("reject_sheet", "Брак"), ("watch_links", True),
+                         ("link_col", "A"), ("cuts_col", "B"), ("note_col", "C")):
+                cfg.setdefault(k, v)
+        dlg = SheetDialog(cfg, self)
         if dlg.exec():
             self.sheet_cfg = dlg.values()
             self.qs.setValue("sheet", json.dumps(self.sheet_cfg))
+            self._start_links_watch()
             self._check_texts()
             self.text_timer.start(3000)
             if self.sheet_cfg.get("url") and self.items:
@@ -2483,12 +2555,22 @@ class MainWindow(QMainWindow):
             if k in upd:
                 row[k] = upd[k]
 
-    def cut_all(self):
+    def _auto_cut_soon(self):
+        if self.settings.auto_cut and self.sheet_cfg.get("url"):
+            self.auto_timer.start()
+
+    def cut_all(self, auto=False):
+        """auto: started by itself after an analysis (auto_cut) — no questions; files cut or noted already, or on
+        their way, are left alone, and so are files whose table write failed (the next «Вырезать все» does them)."""
+        if auto and not (self.settings.auto_cut and self.sheet_cfg.get("url")):
+            return
         todo, no_row, bad, unfit, unchecked, skipped = [], [], [], [], [], []
         wanted, outside = self._work_rows(), 0
         for r in range(self.table.rowCount()):
             fid = self.table.item(r, C_FILE).data(Qt.UserRole)
             it = self.items[fid]
+            if fid in self._cut_outputs or fid in self._noting:  # on its way already
+                continue
             if not it["result"] or (it.get("cut") and not it.get("recut") and
                                     (it["status"].startswith("вырезано") or
                                      self._proper_status(it).startswith("вырезано") and it["text"] is None)):
@@ -2521,7 +2603,12 @@ class MainWindow(QMainWindow):
                         unfit.append((fid, tc, why))
                     continue
             todo.append((fid, cuts, tc))
-        unwritten = self._unwritten() if self.sheet_cfg.get("url") else []
+        unwritten = self._unwritten() if self.sheet_cfg.get("url") and not auto else []
+        if auto:
+            if todo or unfit:
+                log_event(f"вырезка сама: {len(todo)} подходят, {len(unfit)} не подходят")
+                self._after_fresh_rows(lambda: self._start_cuts(todo, [], unfit))
+            return
         if not todo and not unwritten and not unfit:
             text = "Нет проанализированных файлов, которые ещё не вырезаны."
             if no_row:
@@ -2568,12 +2655,14 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "Вырезать все", text.lstrip()) != QMessageBox.Yes:
             return
 
-        def start():
-            for fid, cuts, tc in todo:
+        self._after_fresh_rows(lambda: self._start_cuts(todo, unwritten, unfit))
+
+    def _start_cuts(self, todo, unwritten, unfit):
+        for fid, cuts, tc in todo:
+            if fid in self.items and fid not in self._cut_outputs:
                 self._queue_cut(fid, cuts, tc)
-            self._queue_rewrite(unwritten)
-            self._queue_notes(unfit)
-        self._after_fresh_rows(start)
+        self._queue_rewrite(unwritten)
+        self._queue_notes([u for u in unfit if u[0] in self.items and u[0] not in self._noting])
 
     def _queue_notes(self, unfit):
         """Files that do not fit: not cut; their timecodes and the reason go to the table (D and E)."""
@@ -2589,12 +2678,174 @@ class MainWindow(QMainWindow):
             if upd:
                 updates.append(upd)
                 fids.append(fid)
+                self._noting.add(fid)
             else:
                 it["noted"] = True
+                self._want_log(fid, "reject")
         if updates:
             self.net.add(0, "sheet", {"cfg": self.sheet_cfg, "updates": updates, "noted": fids})
             self.progress.setVisible(True)
         self._save_session()
+
+    # ------------------------------------------------------------------ sheets of finished / rejected videos
+    def _want_log(self, fid, kind):
+        """kind "done" (cut, onto the sheet of finished videos) or "reject" (not fitting, onto the sheet for those)."""
+        it = self.items.get(fid)
+        target = self.sheet_cfg.get("done_sheet" if kind == "done" else "reject_sheet")
+        if not it or not target or not self.sheet_cfg.get("url") or it.get("logged") == kind:
+            return
+        it["log_pending"] = kind
+        if not self._log_in_flight:
+            self.log_timer.start(3000)
+
+    def _cut_note(self, it):
+        """"вырезано 4:48: музыка 4:20, паузы и тишина 0:28" from the analysis' cuts."""
+        res, cut = it["result"] or {}, it.get("cut") or {}
+        total = max(0.0, (cut.get("source_duration") or res.get("duration") or 0) - (cut.get("output_duration") or 0))
+        if it["text"] is not None:
+            return f"вырезано {fmt_time(total)} (таймкоды поправлены вручную)"
+        by = {}
+        for c in res.get("cuts") or []:
+            reasons = " ".join(c.get("reasons") or [c.get("reason", "")])
+            name = next((g for g, keys in CUT_GROUPS if any(k in reasons for k in keys)), "начало/конец и прочее")
+            by[name] = by.get(name, 0.0) + c["end"] - c["start"]
+        parts = ", ".join(f"{k} {fmt_time(v)}" for k, v in sorted(by.items(), key=lambda kv: -kv[1]) if v >= 1)
+        lang = res.get("language") or {}
+        extra = (f"; {LANGUAGES.get(lang['target'], lang['target'])} {lang['target_share']:.0%} речи"
+                 if lang.get("target_share") is not None else "")
+        return (f"вырезано {fmt_time(total)}" + (f": {parts}" if parts else "") if total >= 1 else "вырезать было нечего") \
+            + extra
+
+    def _log_entry(self, it, kind):
+        info = self.sheet_rows.get(it.get("row")) if it.get("row") else None
+        if not info:
+            return None
+        res, cut = it["result"] or {}, it.get("cut") or {}
+        source = self.sheet_cfg.get("sheet") or "первый лист"
+        dur = fmt_time(res.get("duration") or cut.get("source_duration") or 0)
+        when = time.strftime("%Y-%m-%d %H:%M")
+        if kind == "done":
+            tc = cut.get("timecodes") or res.get("timecodes") or ""
+            cells = [source, info["link"], tc, self._cut_note(it), str(it["row"]),
+                     fmt_time(cut.get("output_duration") or 0), dur, os.path.basename(cut.get("output") or ""), when]
+        else:
+            why = suitability(res, self.settings.dialogue) or []
+            reason = " + ".join(why) or ("ВСЯ ЗАПИСЬ ВЫРЕЗАНА" if cut.get("empty") else "")
+            cells = [source, info["link"], reason, str(it["row"]), dur, when]
+        return {"id": info["id"], "cells": cells}
+
+    def _flush_log(self):
+        if self._log_in_flight or not self.sheet_cfg.get("url"):
+            return
+        groups, fids = {}, {}
+        for fid, it in self.items.items():
+            kind = it.get("log_pending")
+            if not kind:
+                continue
+            entry = self._log_entry(it, kind)
+            target = self.sheet_cfg.get("done_sheet" if kind == "done" else "reject_sheet")
+            if entry is None or not target:
+                continue
+            groups.setdefault(target, (DONE_HEADER if kind == "done" else REJECT_HEADER, []))[1].append(entry)
+            fids[fid] = kind
+        if not fids:
+            return
+        self._log_in_flight = True
+        self.net.add(0, "log", {"cfg": self.sheet_cfg, "fids": fids,
+                                "groups": [(t, h, e) for t, (h, e) in groups.items()]})
+
+    # ------------------------------------------------------------------ new links in the table, for 4K
+    def _poll_links(self):
+        """Looks at the table now and then: rows read afresh tell which links are new (see _offer_new_links)."""
+        if not (self.sheet_cfg.get("url") and self.sheet_cfg.get("watch_links")):
+            self.links_timer.stop()
+            return
+        if self.net.pending <= 0:
+            self._after_fresh_rows(lambda: None)
+        if self.settings.auto_cut and self._unwritten():  # cut while the table did not answer: written now
+            self._queue_rewrite(self._unwritten())
+
+    def _offer_new_links(self):
+        """New links of the watched table (no timecodes, no note, not red, not a repeat, not in the program) are put
+        on the clipboard for 4K Video Downloader+, a batch at a time: the next batch once this one has arrived
+        (or after LINKS_AGAIN)."""
+        if not (self.sheet_cfg.get("url") and self.sheet_cfg.get("watch_links")) or not self.sheet_rows:
+            return
+        have = {it["row"] for it in self.items.values() if it.get("row")}
+        waiting = select_links(list(self.sheet_rows.values()), 1, 10 ** 9, True, have)
+        by_id = {r["row"]: r["id"] for r in self.sheet_rows.values()}
+        now = time.time()
+        batch = json.loads(self.qs.value("links_batch_now", "[]") or "[]")  # [[row, link, id], …] offered last
+        left = [b for b in batch if b[0] not in have and any(b[0] == w[0] for w in waiting)]
+        offered_at = float(self.qs.value("links_batch_time", 0) or 0)
+        if left and now - offered_at < LINKS_AGAIN:
+            self._show_links_notice(left, len(waiting), again=False)
+            return
+        fresh = []
+        for row, link in waiting:
+            vid = by_id.get(row)
+            seen = self.offered.get(vid)
+            if seen and (now - seen[0] < LINKS_AGAIN or seen[1] >= LINKS_TRIES):
+                continue
+            fresh.append([row, link, vid])
+            if len(fresh) >= int(self.sheet_cfg.get("links_batch") or LINKS_BATCH):
+                break
+        if not fresh:
+            self._close_links_notice()
+            return
+        for _, _, vid in fresh:
+            self.offered[vid] = [now, (self.offered.get(vid) or [0, 0])[1] + 1]
+        self.qs.setValue("offered_links", json.dumps(self.offered))
+        self.qs.setValue("links_batch_now", json.dumps(fresh))
+        self.qs.setValue("links_batch_time", now)
+        clipboard().setText("\n".join(link for _, link, _ in fresh))
+        log_event(f"новые ссылки для 4K: {len(fresh)} (строки {fresh[0][0]}–{fresh[-1][0]}), всего ждут {len(waiting)}")
+        self._show_links_notice(fresh, len(waiting), again=True)
+        QApplication.alert(self)
+
+    def _show_links_notice(self, batch, waiting, again):
+        rows = f"строки {batch[0][0]}–{batch[-1][0]}" if len(batch) > 1 else f"строка {batch[0][0]}"
+        text = (f"<b>Новые ссылки для 4K Video Downloader+: {len(batch)}</b> ({rows}; всего ждут загрузки {waiting}).<br>"
+                + ("Они уже скопированы" if again else "Скопированы раньше, ещё не скачаны")
+                + " — в 4K Video Downloader+ нажмите «Вставить ссылку». Следующие программа скопирует, когда эти "
+                  "скачаются.")
+        self.status_text.setText(f"Новые ссылки для 4K Video Downloader+: {len(batch)} — нажмите там «Вставить ссылку».")
+        if self._links_notice is None:
+            box = QDialog(self)
+            box.setWindowTitle("Новые ссылки")
+            lay = QVBoxLayout(box)
+            box.label = QLabel("")
+            box.label.setWordWrap(True)
+            box.label.setMinimumWidth(420)
+            lay.addWidget(box.label)
+            buttons = QHBoxLayout()
+            again_b = QPushButton("Скопировать ещё раз")
+            again_b.clicked.connect(lambda: clipboard().setText("\n".join(b[1] for b in self._links_batch)))
+            close_b = QPushButton("Закрыть")
+            close_b.clicked.connect(box.close)
+            buttons.addStretch(1)
+            buttons.addWidget(again_b)
+            buttons.addWidget(close_b)
+            lay.addLayout(buttons)
+            box.finished.connect(lambda *_: setattr(self, "_links_notice", None))
+            self._links_notice = box
+        self._links_batch = batch
+        self._links_notice.label.setText(text)
+        self._links_notice.show()
+
+    def _close_links_notice(self):
+        box, self._links_notice = self._links_notice, None
+        if box is not None:
+            box.close()
+
+    def _start_links_watch(self):
+        if self.sheet_cfg.get("url") and self.sheet_cfg.get("watch_links"):
+            if not self.links_timer.isActive():
+                self.links_timer.start()
+            QTimer.singleShot(1500, self._poll_links)
+        else:
+            self.links_timer.stop()
+            self._close_links_notice()
 
     def _put_aside(self, path):
         """A result with background music in it is moved into a subfolder (not deleted)."""
@@ -2836,6 +3087,7 @@ class MainWindow(QMainWindow):
             self.sheet_rows = {r["row"]: r for r in res["rows"]}
             self.sheet_version = res.get("version")
             self._mark_skips()
+            self._offer_new_links()
             if self.work_spec:  # the rows of the chosen videos may be others now
                 self._apply_work_rows()
             then, self._rows_then = self._rows_then, None
@@ -2846,9 +3098,26 @@ class MainWindow(QMainWindow):
         if kind == "match":
             self._match_queued = False
             self._apply_matches(res)
+            self._offer_new_links()
+            self._auto_cut_soon()  # files that waited for their row
             if any(it.get("row") is None and it.get("row_how") != "вручную" for it in self.items.values()) \
                     and self._pending_match_paths():
                 self.find_rows(quiet=True)  # files that arrived while the search was running
+            self._maybe_idle(keep_text=True)
+            return
+        if kind == "log":
+            self._log_in_flight = False
+            n = {}
+            for f, k in res["fids"].items():
+                f = int(f)
+                if f in self.items and self.items[f].get("log_pending") == k:
+                    self.items[f]["logged"], self.items[f]["log_pending"] = k, None
+                    n[k] = n.get(k, 0) + 1
+            self._save_session()
+            names = {"done": self.sheet_cfg.get("done_sheet"), "reject": self.sheet_cfg.get("reject_sheet")}
+            self.status_text.setText("Записано на лист " + ", ".join(f"«{names[k]}»: {v}" for k, v in n.items()) + ".")
+            if any(it.get("log_pending") for it in self.items.values()):
+                self.log_timer.start(1000)
             self._maybe_idle(keep_text=True)
             return
         it = self.items.get(fid)
@@ -2859,10 +3128,13 @@ class MainWindow(QMainWindow):
             self.status_text.setText(f"Строка {ups[0]['row']}: таймкоды записаны в таблицу." if len(ups) == 1
                                      else f"Дописано в таблицу строк: {len(ups)}.")
             for f in res.get("noted", []):  # files that do not fit: their reason is in the table now
+                self._noting.discard(f)
                 if f in self.items:
                     self.items[f]["noted"] = True
+                    self._want_log(f, "reject")
             for f in res.get("fids", []):  # cut earlier, written only now
                 if f in self.items and self.items[f].get("cut"):
+                    self._want_log(f, "done")
                     self.items[f]["cut"]["sheet"] = "записано"
                     self.items[f]["status"] = self.items[f]["status"].replace("таблица: ошибка", "в таблице ✓")
                     self._refresh_row(f)
@@ -2884,6 +3156,7 @@ class MainWindow(QMainWindow):
                         self.text_timer.start(5000)
                 log_event(f"анализ: {os.path.basename(it['path'])} -> {res['timecodes']}")
                 QTimer.singleShot(0, self._check_texts)
+                self._auto_cut_soon()
             else:
                 before = it.get("cut") or {}
                 if res.get("empty") and before.get("output"):  # cut again, and nothing is left: the old file goes
@@ -2893,6 +3166,10 @@ class MainWindow(QMainWindow):
                 log_event(f"вырезано: {os.path.basename(it['path'])} -> {res['output'] or 'целиком, без файла'} "
                           f"(без потерь: {ok}, таблица: {res.get('sheet', '-')})")
                 it["status"] = self._proper_status(dict(it, cut=dict(res, sheet=None)))
+                if res.get("empty"):
+                    self._want_log(fid, "reject")  # nothing left of it
+                elif res.get("sheet") in ("записано", None):
+                    self._want_log(fid, "done")
                 if res.get("sheet") == "записано":
                     it["status"] += ", в таблице ✓"
                     self._remember_written(res["sheet_update"])
@@ -2907,10 +3184,24 @@ class MainWindow(QMainWindow):
         self._maybe_idle()
 
     def on_failed(self, fid, kind, msg):
+        if kind == "sheet":
+            self._noting.clear()  # their notes did not reach the table: the next cut (by hand or by itself) tries again
         if kind == "analyze":
             self._analysis_pending.discard(fid)
         elif kind == "cut":
             self._cut_outputs.pop(fid, None)
+        if kind == "log":
+            self._log_in_flight = False
+            log_event(f"ошибка (лист готовых/брака): {msg}")
+            if msg != "остановлено":
+                old = "unknown action" in msg
+                self.status_text.setText(
+                    "Листы готовых и брака не заполняются: код скрипта в таблице старый — «Таблица…» → «Скопировать код "
+                    "для Google» и замените его в Apps Script (Управление развёртываниями → Новая версия)." if old else
+                    "Не удалось записать на лист готовых/брака — повторю через 2 минуты: " + msg.splitlines()[0])
+                self.log_timer.start(120000)
+            self._maybe_idle(keep_text=True)
+            return
         if kind == "compact":
             if self._downloader_dialog is not None and hasattr(self._downloader_dialog, "compacted"):
                 self._downloader_dialog.compacted(f"Не получилось: {msg.splitlines()[0]}")
@@ -3181,7 +3472,8 @@ class MainWindow(QMainWindow):
                          "row": it.get("row"), "row_how": it.get("row_how", ""), "noted": it.get("noted", False),
                          "skip": it.get("skip"), "has_text": it.get("full_text") is not None,
                          "text_written": it.get("text_written", False), "text_only": it.get("text_only", False),
-                         "recut": it.get("recut", False)})
+                         "recut": it.get("recut", False), "logged": it.get("logged"),
+                         "log_pending": it.get("log_pending")})
         self._write_seen()
         for it in self.items.values():  # transcripts not in their own file yet (e.g. from version 1.6)
             if it.get("full_text") is not None and not it.get("_text_stored"):

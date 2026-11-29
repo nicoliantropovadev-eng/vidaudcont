@@ -8,10 +8,13 @@ const grid = JSON.parse(fs.readFileSync(reqPath, "utf8")).grid;  // array of row
 const colors = JSON.parse(fs.readFileSync(reqPath, "utf8")).colors || {};  // "row,col" -> {bg, fg}
 const formats = {};
 
+const more = JSON.parse(fs.readFileSync(reqPath, "utf8")).sheets || {};  // other sheets: name -> grid
+
+function makeSheet(name, grid) {
 function cell(r, c) { return (grid[r - 1] || [])[c - 1] || ""; }
 
-const sheet = {
-  getName: () => "Sheet1",
+return {
+  getName: () => name,
   getLastRow: () => {
     let n = grid.length;
     while (n > 0 && !(grid[n - 1] || []).some((v) => String(v) !== "")) n--;
@@ -76,10 +79,16 @@ const sheet = {
     },
   }),
 };
+}
+const sheet = makeSheet("Sheet1", grid);
+const sheets = [sheet];
+const grids = { Sheet1: grid };
+Object.keys(more).forEach((n) => { grids[n] = more[n]; sheets.push(makeSheet(n, more[n])); });
 const ctx = {
   SpreadsheetApp: {
-    getActiveSpreadsheet: () => ({ getName: () => "Test table", getSheets: () => [sheet],
-                                   getSheetByName: (n) => (n === "Sheet1" ? sheet : null) }),
+    getActiveSpreadsheet: () => ({ getName: () => "Test table", getSheets: () => sheets,
+                                   getSheetByName: (n) => sheets.find((x) => x.getName() === n) || null,
+                                   insertSheet: (n) => { grids[n] = []; const x = makeSheet(n, grids[n]); sheets.push(x); return x; } }),
     flush: () => {},
   },
   LockService: { getScriptLock: () => ({ waitLock: () => {}, releaseLock: () => {} }) },
@@ -97,4 +106,4 @@ const responses = requests.map((q) => {
   const res = q.method === "GET" ? ctx.doGet({ parameter: q.body }) : ctx.doPost({ postData: { contents: JSON.stringify(q.body) } });
   return JSON.parse(res.text);
 });
-console.log(JSON.stringify({ responses, grid, formats }));
+console.log(JSON.stringify({ responses, grid, formats, sheets: grids }));

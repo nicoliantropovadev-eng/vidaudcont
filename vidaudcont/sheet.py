@@ -32,7 +32,8 @@ class SheetError(RuntimeError):
 
 COLORS_VERSION = 2  # the connector that reports row colours (rows marked red)
 TEXTS_VERSION = 3   # ...and puts transcripts one after another
-SCRIPT_VERSION = 3  # the latest connector
+LOG_VERSION = 4     # ...and lists finished and rejected videos on sheets of their own
+SCRIPT_VERSION = 4  # the latest connector
 CONNECTION_PREFIX = "VIDAUDCONT-CONNECTION:"
 CONNECTION_FIELDS = ("url", "key", "sheet", "link_col", "cuts_col", "note_col")
 
@@ -184,6 +185,16 @@ class SheetClient:
     def compact(self):
         """Empty rows of this sheet removed, the rest kept in its order (script 3)."""
         return self._call({"action": "compact"}, post=True)
+
+    def log(self, target, header, entries, batch=50):
+        """entries: [{id, cells}] -> one numbered row each on the sheet `target` (made if missing); a video already
+        there is not added again. Returns [{id, row, nr}] (nr None: it was there already). Script 4."""
+        out = []
+        for i in range(0, len(entries), batch):
+            data = self._call({"action": "log", "target": target, "header": header, "entries": entries[i:i + batch]},
+                              post=True)
+            out += data["written"]
+        return out
 
     def write(self, updates, batch=100):
         """updates: [{row, cuts?, note?}] -> number written."""

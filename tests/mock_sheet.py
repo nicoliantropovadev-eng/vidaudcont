@@ -15,7 +15,8 @@ class MockSheet:
         self.pending = {}
         self.writes = []
         self.colors = {}  # row -> {"bg": [...], "fg": "#…"}, as the connector reports them
-        self.version = 3
+        self.version = 4
+        self.logs = {}  # sheet of finished / rejected videos -> [{id, nr, cells, header}]
         self.requests = 0
         self.fail_gets = self.fail_posts = 0  # answer that many next requests with Google's 404 page
         self.fail_row = None  # ... or every write to this row
@@ -109,6 +110,16 @@ class MockSheet:
                     if self.version >= 2:
                         rows[-1].update(self.colors.get(i, {"bg": [], "fg": "#000000"}))
             return {"ok": True, "sheet": "Sheet1", "rows": rows} | ({"version": self.version} if self.version >= 2 else {})
+        if p.get("action") == "log" and self.version >= 4:  # finished / rejected videos, numbered, one per video
+            got = self.logs.setdefault(p["target"], [])
+            out = []
+            for e in p.get("entries", []):
+                if any(x["id"] == e["id"] for x in got):
+                    out.append({"id": e["id"], "row": None, "nr": None})
+                    continue
+                got.append({"id": e["id"], "nr": len(got) + 1, "cells": e["cells"], "header": p["header"]})
+                out.append({"id": e["id"], "row": len(got) + 1, "nr": len(got)})
+            return {"ok": True, "written": out}
         if p.get("action") == "write":
             for u in p.get("updates", []):
                 self.writes.append(u)
