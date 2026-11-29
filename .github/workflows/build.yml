@@ -20,7 +20,7 @@ jobs:
             requirements: requirements.txt
             artifact: VidAudCont-Windows
           - name: Mac-AppleSilicon
-            os: macos-14
+            os: macos-15
             requirements: requirements-macos.txt
             wheel_platform: macosx_12_0_arm64
             artifact: VidAudCont-Mac-AppleSilicon
